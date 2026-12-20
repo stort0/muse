@@ -1,0 +1,184 @@
+diff --git a/include/basalt/kernels/kv_fp4.cuh b/include/basalt/kernels/kv_fp4.cuh
+index b2d6971c2..7bceb063c 100644
+--- a/include/basalt/kernels/kv_fp4.cuh
++++ b/include/basalt/kernels/kv_fp4.cuh
+@@ -56,17 +56,28 @@ __device__ __forceinline__ uint32_t kv4_group_code(float v, float s) {
+     return kv4_e2m1_code(fminf(fmaxf(v / s, -6.0f), 6.0f));
+ }
+ 
+-// Eight values from four code bytes (value 2i in byte i's low nibble) and their group's scale byte, as fp16: each value is
+-// code x scale, exact in fp32 before the one rounding to fp16.
++// Eight values from four code bytes (value 2i in byte i's low nibble) and their group's scale byte, as fp16: each code
++// times its E4M3 scale is exact in fp16 (no rounding).
+ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_byte) {
+-    const float s = kv4_e4m3_value(scale_byte) * 16384.0f;
+-    __half2 h[4];
+-#pragma unroll
+-    for (int e = 0; e < 4; ++e) {
+-        const uint32_t b = (codes >> (8 * e)) & 0xffu;
+-        h[e] = __floats2half2_rn(kv4_e2m1_value14(b & 15u) * s, kv4_e2m1_value14(b >> 4) * s);
+-    }
+-    return *reinterpret_cast<uint4*>(h);
++    const unsigned short sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_byte, __NV_E4M3).x;
++    const unsigned sc2 = (unsigned) sh | ((unsigned) sh << 16);
++    uint4 out;
++    asm("{\n"
++        ".reg .b8 b0, b1, b2, b3;\n"
++        ".reg .b32 t0, t1, t2, t3;\n"
++        "mov.b32 {b0, b1, b2, b3}, %4;\n"
++        "cvt.rn.f16x2.e2m1x2 t0, b0;\n"
++        "cvt.rn.f16x2.e2m1x2 t1, b1;\n"
++        "cvt.rn.f16x2.e2m1x2 t2, b2;\n"
++        "cvt.rn.f16x2.e2m1x2 t3, b3;\n"
++        "mul.rn.f16x2 %0, t0, %5;\n"
++        "mul.rn.f16x2 %1, t1, %5;\n"
++        "mul.rn.f16x2 %2, t2, %5;\n"
++        "mul.rn.f16x2 %3, t3, %5;\n"
++        "}\n"
++        : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
++        : "r"(codes), "r"(sc2));
++    return out;
+ }
+ 
+ // The normalized Hadamard transform of a block's 256 values, one per thread, through shared memory `xs` (256 floats).
+diff --git a/src/kernels/cuda/iq_kernels.cu b/src/kernels/cuda/iq_kernels.cu
+index c3a7b85f8..d01c6ab38 100644
+--- a/src/kernels/cuda/iq_kernels.cu
++++ b/src/kernels/cuda/iq_kernels.cu
+@@ -191,7 +191,8 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
+ void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
+     const long long n = (long long) n_rows * n_cols;
+     if (n <= 0) return;
+-    quantize_q8_1_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
++    launch_pdl(quantize_q8_1_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream,
++               x, (block_q8_1*) y, n);
+     check("quantize_q8_1_rows");
+ }
+ 
+diff --git a/src/kernels/cuda/iq_kernels_quant.cuh b/src/kernels/cuda/iq_kernels_quant.cuh
+index 998a1eeae..01396099f 100644
+--- a/src/kernels/cuda/iq_kernels_quant.cuh
++++ b/src/kernels/cuda/iq_kernels_quant.cuh
+@@ -7,6 +7,7 @@
+ #include "basalt/kernels/mxfp4_scale.hpp"
+ #include "basalt/kernels/packed_byte.hpp"
+ #include "basalt/kernels/q8_1_finite.hpp"
++#include "basalt/kernels/pdl.hpp"
+ 
+ #include <cuda_fp16.h>
+ #include <cuda_fp8.h>
+@@ -38,6 +39,8 @@ __device__ __forceinline__ void q8_1_store(const float xi, block_q8_1* __restric
+ }
+ 
+ __global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __restrict__ y, long long n) {
++    pdl_launch_dependents();
++    pdl_wait();
+     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+     if (i >= n) return;
+     q8_1_store(x[i], y, i);
+diff --git a/src/models/museglimmer/kernels/kv_fp4.cuh b/src/models/museglimmer/kernels/kv_fp4.cuh
+index 8ef1ac726..2d55eae70 100644
+--- a/src/models/museglimmer/kernels/kv_fp4.cuh
++++ b/src/models/museglimmer/kernels/kv_fp4.cuh
+@@ -37,22 +37,27 @@ __device__ __forceinline__ uint32_t kv4_code(float v) {
+     return m | ((__float_as_uint(v) >> 31) << 3);
+ }
+ 
+-/// An E2M1 code's value: its sign, exponent and mantissa bits land on an fp16's bits 15 and 11..9, which is the value times
+-/// 2^-14.
+-__device__ __forceinline__ float kv4_value(uint32_t code) {
+-    return __half2float(__ushort_as_half((unsigned short) (((code & 8u) << 12) | ((code & 7u) << 9)))) * 16384.0f;
+-}
+-
+ /// Eight channels from four code bytes (channel 2i in byte i's low nibble) and their group's scale byte, as four fp16 pairs.
+ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code) {
+-    const float s = kv4_scale_value(scale_code);
+-    __half2 h[4];
+-#pragma unroll
+-    for (int e = 0; e < 4; ++e) {
+-        const uint32_t b = (codes >> (8 * e)) & 0xffu;
+-        h[e] = __floats2half2_rn(kv4_value(b & 15u) * s, kv4_value(b >> 4) * s);
+-    }
+-    return *reinterpret_cast<uint4*>(h);
++    const unsigned short sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_code, __NV_E4M3).x;
++    const unsigned sc2 = (unsigned) sh | ((unsigned) sh << 16);
++    uint4 out;
++    asm("{\n"
++        ".reg .b8 b0, b1, b2, b3;\n"
++        ".reg .b32 t0, t1, t2, t3;\n"
++        "mov.b32 {b0, b1, b2, b3}, %4;\n"
++        "cvt.rn.f16x2.e2m1x2 t0, b0;\n"
++        "cvt.rn.f16x2.e2m1x2 t1, b1;\n"
++        "cvt.rn.f16x2.e2m1x2 t2, b2;\n"
++        "cvt.rn.f16x2.e2m1x2 t3, b3;\n"
++        "mul.rn.f16x2 %0, t0, %5;\n"
++        "mul.rn.f16x2 %1, t1, %5;\n"
++        "mul.rn.f16x2 %2, t2, %5;\n"
++        "mul.rn.f16x2 %3, t3, %5;\n"
++        "}\n"
++        : "=r"(out.x), "=r"(out.y), "=r"(out.z), "=r"(out.w)
++        : "r"(codes), "r"(sc2));
++    return out;
+ }
+ 
+ }  // namespace basalt::models::museglimmer
+diff --git a/tests/kernels/narrow_bf16_parity.cu b/tests/kernels/narrow_bf16_parity.cu
+index 5a4e2243c..151c73c89 100644
+--- a/tests/kernels/narrow_bf16_parity.cu
++++ b/tests/kernels/narrow_bf16_parity.cu
+@@ -3,8 +3,10 @@
+ // every E2M1 byte at every UE4M3 scale byte in each byte of the word, bit for bit, NaNs included (their bits against the
+ // other route; the host only says NaN).  Built with CUDA 13.2 or later this checks the direct instruction against the
+ // fallback; built with 13.0 or 13.1 both sides are the fallback and the host values check it.  Exit 77 without a GPU.
++#include "basalt/kernels/kv_fp4.cuh"
+ #include "basalt/kernels/narrow_bf16.cuh"
+ 
++#include <cuda_fp16.h>
+ #include <cuda_fp8.h>
+ #include <cuda_runtime.h>
+ 
+@@ -49,6 +51,16 @@ __global__ void e2m1(unsigned* got, unsigned* alt) {
+     }
+ }
+ 
++
++__global__ void kv4_decode(unsigned* got) {
++    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
++    const uint4 v = bk::kv4_decode8(e2m1_word(i), i >> 8);
++    got[4 * i + 0] = v.x;
++    got[4 * i + 1] = v.y;
++    got[4 * i + 2] = v.z;
++    got[4 * i + 3] = v.w;
++}
++
+ float e4m3f(unsigned b) {
+     __nv_fp8_e4m3 v;
+     const uint8_t u = (uint8_t) b;
+@@ -112,6 +124,27 @@ int main() {
+                 check("e2m1x8 scaled", i, half, g[4 * i + k], a[4 * i + k], e2m1f(w >> (8 * k + 4 * half)) * sc);
+     }
+ 
++
++    kv4_decode<<<kN / 256, 256>>>(got);
++    if (cudaMemcpy(g.data(), got, 4 * kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) {
++        std::printf("FAIL: kv4_decode kernel: %s\n", cudaGetErrorString(cudaGetLastError()));
++        return 1;
++    }
++    for (unsigned i = 0; i < kN; ++i) {
++        const float sc = e4m3f(i >> 8);
++        const unsigned w = e2m1_word(i);
++        for (int k = 0; k < 4; ++k)
++            for (int half = 0; half < 2; ++half) {
++                const unsigned gh = (g[4 * i + k] >> (16 * half)) & 0xffffu;
++                const float want = e2m1f(w >> (8 * k + 4 * half)) * sc;
++                const bool ok = want != want ? ((gh & 0x7c00u) == 0x7c00u && (gh & 0x03ffu) != 0)
++                                             : gh == __half_as_ushort(__float2half_rn(want));
++                if (!ok && fails++ < 8)
++                    std::printf("FAIL kv4_decode8 input 0x%x k %d half %d: got 0x%04x, host 0x%04x\n", i, k, half, gh,
++                                (unsigned) __half_as_ushort(__float2half_rn(want)));
++            }
++    }
++
+     std::printf("%s (%s): %d failures\n", fails ? "FAIL" : "OK",
+                 BASALT_CVT_BF16X2_NARROW ? "the direct cvt against the f16 route" : "the f16 route on both sides",
+                 fails);

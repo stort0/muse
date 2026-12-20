@@ -158,17 +158,25 @@ void Model::destroy() {
     if (norms_dev) cudaFree(norms_dev);
     if (scales_dev) cudaFree(scales_dev);
     if (weights_arena) cudaFree(weights_arena);
+    if (embed_host) cudaFreeHost(embed_host);
     scratch_buf = nullptr; draft_ring_buf = nullptr; kv_buf = nullptr;
     rope_lo = rope_hi = nullptr; norms_dev = scales_dev = nullptr; weights_arena = nullptr;
+    embed_host = embed_dev = nullptr; embed_host_bytes = 0;
 }
 
 void Model::print_memory(const char* what) const {
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-    std::fprintf(stderr, "[muse] %s: weights=%.1f MiB kv=%.1f MiB draft_rings=%.1f MiB scratch=%.1f MiB | gpu free=%.1f MiB total=%.1f MiB\n",
-                 what, (double) weights_bytes / 1048576.0, (double) kv_bytes / 1048576.0,
-                 (double) draft_ring_bytes / 1048576.0, (double) scratch_bytes / 1048576.0,
-                 (double) free_b / 1048576.0, (double) total_b / 1048576.0);
+    if (embed_host_bytes)
+        std::fprintf(stderr, "[muse] %s: weights=%.1f MiB kv=%.1f MiB draft_rings=%.1f MiB scratch=%.1f MiB host_embed=%.1f MiB | gpu free=%.1f MiB total=%.1f MiB\n",
+                     what, (double) weights_bytes / 1048576.0, (double) kv_bytes / 1048576.0,
+                     (double) draft_ring_bytes / 1048576.0, (double) scratch_bytes / 1048576.0,
+                     (double) embed_host_bytes / 1048576.0, (double) free_b / 1048576.0, (double) total_b / 1048576.0);
+    else
+        std::fprintf(stderr, "[muse] %s: weights=%.1f MiB kv=%.1f MiB draft_rings=%.1f MiB scratch=%.1f MiB | gpu free=%.1f MiB total=%.1f MiB\n",
+                     what, (double) weights_bytes / 1048576.0, (double) kv_bytes / 1048576.0,
+                     (double) draft_ring_bytes / 1048576.0, (double) scratch_bytes / 1048576.0,
+                     (double) free_b / 1048576.0, (double) total_b / 1048576.0);
 }
 
 static Linear make_linear(const TensorDesc& d, const TensorData& td, bool allow_ggml) {
@@ -214,13 +222,39 @@ bool Model::load(const std::string& manifest_path, int64_t ctx, bool load_drafte
     const auto skip_tensor = [&](const TensorDesc& d) {
         return !load_drafter && d.key.rfind("dflash.", 0) == 0;
     };
+    // The token embedding is only read a row or a few rows at a time; keep it in mapped
+    // page-locked host memory instead of VRAM, freeing ~0.7 GiB for the KV cache.
+    bool embed_on_host = false;
+    for (const TensorDesc& d : man.tensors) {
+        if (skip_tensor(d) || d.key != "embed.weight") continue;
+        void* h = nullptr;
+        if (cudaHostAlloc(&h, (size_t) d.bytes, cudaHostAllocMapped) == cudaSuccess) {
+            void* devp = nullptr;
+            if (cudaHostGetDevicePointer(&devp, h, 0) == cudaSuccess) {
+                embed_host = h;
+                embed_dev = devp;
+                embed_host_bytes = (size_t) d.bytes;
+                embed_on_host = true;
+            } else {
+                cudaGetLastError();
+                cudaFreeHost(h);
+            }
+        } else {
+            cudaGetLastError();
+        }
+        break;
+    }
     for (size_t i = 0; i < man.tensors.size(); ++i) {
         const TensorDesc& d = man.tensors[i];
         if (skip_tensor(d)) continue;
         if (d.kind == TensorKind::Nvfp4 || d.kind == TensorKind::Ggml || d.kind == TensorKind::Bf16Raw) {
-            arena_need = align_up(arena_need, 256);
-            dev_off[i] = arena_need;
-            arena_need += align_up((size_t) d.bytes, 256);
+            if (embed_on_host && d.key == "embed.weight") {
+                dev_off[i] = SIZE_MAX;
+            } else {
+                arena_need = align_up(arena_need, 256);
+                dev_off[i] = arena_need;
+                arena_need += align_up((size_t) d.bytes, 256);
+            }
         }
         if (d.kind == TensorKind::Nvfp4) ++n_scales;
         if (d.kind == TensorKind::NormF32) n_norms += (size_t) d.cols + 16;
@@ -272,9 +306,14 @@ bool Model::load(const std::string& manifest_path, int64_t ctx, bool load_drafte
             for (int z = 0; z < 16; ++z) norms_host.push_back(0.0f);
             norm_at += (size_t) d.cols + 16;
         } else {
-            uint8_t* dst = weights_arena + dev_off[i];
-            t.ptr = dst;
-            copy_jobs.push_back({fd, d.offset, dst, (size_t) d.bytes, d.key.c_str()});
+            if (embed_on_host && d.key == "embed.weight") {
+                if (!pread_all(fd, embed_host, (size_t) d.bytes, d.offset, d.key.c_str(), err)) { close_all(); return false; }
+                t.ptr = static_cast<const uint8_t*>(embed_dev);
+            } else {
+                uint8_t* dst = weights_arena + dev_off[i];
+                t.ptr = dst;
+                copy_jobs.push_back({fd, d.offset, dst, (size_t) d.bytes, d.key.c_str()});
+            }
             if (d.kind == TensorKind::Nvfp4) {
                 float sc = 0.f;
                 if (!pread_all(fd, &sc, 4, (uint64_t) d.aux_offset, d.key.c_str(), err)) { close_all(); return false; }

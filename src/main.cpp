@@ -38,9 +38,9 @@ static void print_usage(const char* argv0) {
         "Options:\n"
         "  --model FILE           model pack path (positional MODEL.muse is equivalent; required)\n"
         "  --ctx N                context length (default 262144)\n"
-        "  --spec N               max speculative draft tokens, 0 disables (default 6)\n"
+        "  --spec N               max speculative draft tokens, 0 disables (default 7)\n"
         "  --max-tokens N         max tokens per response (default: uncapped; 0 = uncapped)\n"
-        "  --prompt-chunk N       prompt chunk size (default 128)\n"
+        "  --prompt-chunk N       prompt chunk size (default 1024)\n"
         "  --temp T --top-p P --top-k K --seed S   sampling (default greedy)\n"
         "  --image FILE           image for one-shot --prompt (repeatable)\n"
         "  --image-max-tokens N   max image cells (default: uncapped; 0 = uncapped)\n"
@@ -186,9 +186,9 @@ int main(int argc, char** argv) {
     std::vector<std::string> image_paths;
     int image_max_tokens = 0;
     int64_t ctx = 262144;
-    int spec = 6;
+    int spec = 7;
     int max_new = 0;
-    int prompt_chunk = 128;
+    int prompt_chunk = 1024;
     bool stop_eos = true;
     bool print_text = true;
     bool print_ids = false;

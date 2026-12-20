@@ -33,10 +33,10 @@ struct Options {
     int64_t ctx = 8192;
     int pp_tokens = 512;
     int tg_tokens = 128;
-    int spec = 6;
+    int spec = 7;
     int runs = 5;
     int warmup = 1;
-    int prompt_chunk = 128;
+    int prompt_chunk = 1024;
     bool profile = false;
 };
 
@@ -49,7 +49,7 @@ void usage(const char* a0) {
         "  --spec N           speculative draft tokens, 0 disables (default 6)\n"
         "  --runs N           measured repetitions (default 5)\n"
         "  --warmup N         warmup repetitions (default 1)\n"
-        "  --prompt-chunk N   prompt chunk size (default 128)\n"
+        "  --prompt-chunk N   prompt chunk size (default 1024)\n"
         "  --inputs LIST      comma-separated: prose,code,structured (default all)\n"
         "  --label TEXT       label for CSV row (default baseline)\n"
         "  --csv FILE         append median summary rows to CSV (header created if absent)\n"

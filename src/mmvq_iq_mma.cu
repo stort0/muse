@@ -212,18 +212,11 @@ __device__ __forceinline__ void mma_slot(float (&acc)[MT][4][4], const uint8_t* 
 #pragma unroll
     for (int s = 0; s < 2; ++s) {
         const int ib = 8 * s + w;
-        uint32_t b0 = 0, b1 = 0;
-        if (g < ncols) {
-            const uint32_t* xp = reinterpret_cast<const uint32_t*>(slot_x + g * kColWords * 4 + ib * 36);
-            b0 = xp[1 + t];
-            b1 = xp[5 + t];
-        }
-        const float d8a = (2 * t < ncols)
-                              ? __low2float(*reinterpret_cast<const half2*>(slot_x + (2 * t) * kColWords * 4 + ib * 36))
-                              : 0.0f;
-        const float d8b = (2 * t + 1 < ncols)
-                              ? __low2float(*reinterpret_cast<const half2*>(slot_x + (2 * t + 1) * kColWords * 4 + ib * 36))
-                              : 0.0f;
+        (void)ncols;
+        const uint32_t* xp = reinterpret_cast<const uint32_t*>(slot_x + g * kColWords * 4 + ib * 36);
+        const uint32_t b0 = xp[1 + t], b1 = xp[5 + t];
+        const float d8a = __low2float(*reinterpret_cast<const half2*>(slot_x + (2 * t) * kColWords * 4 + ib * 36));
+        const float d8b = __low2float(*reinterpret_cast<const half2*>(slot_x + (2 * t + 1) * kColWords * 4 + ib * 36));
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
             uint32_t a[4];
@@ -289,6 +282,8 @@ mmvq_iq_mma_kernel(const uint8_t* __restrict__ W, size_t rb, const uint8_t* __re
 #pragma unroll
     for (int p = 0; p < STAGES - 1; ++p)
         if (p < nch) issue_w(p);
+    basalt::kernels::pdl_launch_dependents();
+    basalt::kernels::pdl_wait();
 #pragma unroll
     for (int p = 0; p < STAGES - 1; ++p) {
         if (p < nch) issue_xs(p);
@@ -390,14 +385,11 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][4][4], const uint8_t* s
 #pragma unroll
     for (int s = 0; s < 2; ++s) {
         const int k = 8 * s + w;
-        uint32_t b0 = 0, b1 = 0;
-        if (g < ncols) {
-            const uint32_t* xp = sx + g * kS3ColWords + 9 * k;
-            b0 = xp[1 + t];
-            b1 = xp[5 + t];
-        }
-        const float d8a = 2 * t < ncols ? __low2float(*reinterpret_cast<const half2*>(sx + (2 * t) * kS3ColWords + 9 * k)) : 0.0f;
-        const float d8b = 2 * t + 1 < ncols ? __low2float(*reinterpret_cast<const half2*>(sx + (2 * t + 1) * kS3ColWords + 9 * k)) : 0.0f;
+        (void)ncols;
+        const uint32_t* xp = sx + g * kS3ColWords + 9 * k;
+        const uint32_t b0 = xp[1 + t], b1 = xp[5 + t];
+        const float d8a = __low2float(*reinterpret_cast<const half2*>(sx + (2 * t) * kS3ColWords + 9 * k));
+        const float d8b = __low2float(*reinterpret_cast<const half2*>(sx + (2 * t + 1) * kS3ColWords + 9 * k));
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
             uint32_t a[4];
@@ -469,6 +461,7 @@ mmvq_iq3s_mma_kernel(const uint8_t* __restrict__ W, size_t rb, const block_q8_1*
 #pragma unroll
     for (int c = 0; c < C::STAGES - 1; ++c)
         if (c < nch) issue_w(c);
+    basalt::kernels::pdl_launch_dependents();
     basalt::kernels::pdl_wait();
 #pragma unroll
     for (int c = 0; c < C::STAGES - 1; ++c) {
@@ -527,8 +520,8 @@ bool launch_s3(const void* w, const void* x, float* y, int n_in, int n_out, int 
     if (n_in <= 0 || (n_in & 511) != 0) return false;
     const size_t rb = (size_t) (n_in / 256) * 110;
     const dim3 grid((unsigned) ((n_out + 16 * MT - 1) / (16 * MT)));
-    mmvq_iq3s_mma_kernel<MT><<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        static_cast<const uint8_t*>(w), rb, static_cast<const block_q8_1*>(x), y, n_in, n_out, ncols);
+    basalt::kernels::launch_pdl(mmvq_iq3s_mma_kernel<MT>, grid, dim3(256), 0, static_cast<cudaStream_t>(stream),
+                                static_cast<const uint8_t*>(w), rb, static_cast<const block_q8_1*>(x), y, n_in, n_out, ncols);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -555,12 +548,12 @@ bool launch(const void* w, const void* x, float* y, int n_in, int n_out, int nco
     const bool use2 = sms > 0 && (TYPE == 0 ? grid2 >= sms : grid2 > 3 * sms);
     if (use2) {
         const dim3 grid((unsigned) ((n_out + 31) / 32));
-        mmvq_iq_mma_kernel<2, TYPE><<<grid, kThreads, 0, s>>>(
-            static_cast<const uint8_t*>(w), rb, static_cast<const uint8_t*>(x), y, n_in, n_out, ncols);
+        basalt::kernels::launch_pdl(mmvq_iq_mma_kernel<2, TYPE>, grid, dim3(kThreads), 0, s,
+                                    static_cast<const uint8_t*>(w), rb, static_cast<const uint8_t*>(x), y, n_in, n_out, ncols);
     } else {
         const dim3 grid((unsigned) ((n_out + 15) / 16));
-        mmvq_iq_mma_kernel<1, TYPE><<<grid, kThreads, 0, s>>>(
-            static_cast<const uint8_t*>(w), rb, static_cast<const uint8_t*>(x), y, n_in, n_out, ncols);
+        basalt::kernels::launch_pdl(mmvq_iq_mma_kernel<1, TYPE>, grid, dim3(kThreads), 0, s,
+                                    static_cast<const uint8_t*>(w), rb, static_cast<const uint8_t*>(x), y, n_in, n_out, ncols);
     }
     if (cudaGetLastError() != cudaSuccess) return false;
     return true;

@@ -18,6 +18,43 @@ if(NOT EXISTS "${BASALT_SOURCE_DIR}/CMakeLists.txt")
                       "`git submodule update --init --recursive`")
 endif()
 
+# Local performance/numerics patches on the pinned basalt submodule.
+# Applied idempotently at configure time: reverse-check detects an already-patched tree.
+set(BASALT_PATCH "${CMAKE_CURRENT_SOURCE_DIR}/third_party/basalt-changes.patch")
+if(NOT EXISTS "${BASALT_PATCH}")
+  message(FATAL_ERROR "missing basalt patch: ${BASALT_PATCH}")
+endif()
+find_program(BASALT_GIT_EXECUTABLE git)
+if(NOT BASALT_GIT_EXECUTABLE)
+  message(FATAL_ERROR "git is required to apply ${BASALT_PATCH} to the basalt submodule")
+endif()
+execute_process(
+  COMMAND "${BASALT_GIT_EXECUTABLE}" apply --reverse --check "${BASALT_PATCH}"
+  WORKING_DIRECTORY "${BASALT_SOURCE_DIR}"
+  RESULT_VARIABLE BASALT_PATCH_APPLIED
+  OUTPUT_QUIET ERROR_QUIET)
+if(NOT BASALT_PATCH_APPLIED EQUAL 0)
+  execute_process(
+    COMMAND "${BASALT_GIT_EXECUTABLE}" apply --check "${BASALT_PATCH}"
+    WORKING_DIRECTORY "${BASALT_SOURCE_DIR}"
+    RESULT_VARIABLE BASALT_PATCH_CHECK
+    OUTPUT_QUIET ERROR_QUIET)
+  if(NOT BASALT_PATCH_CHECK EQUAL 0)
+    message(FATAL_ERROR "cannot apply ${BASALT_PATCH} to ${BASALT_SOURCE_DIR}; "
+                        "the basalt submodule is dirty or not at the pinned commit")
+  endif()
+  execute_process(
+    COMMAND "${BASALT_GIT_EXECUTABLE}" apply "${BASALT_PATCH}"
+    WORKING_DIRECTORY "${BASALT_SOURCE_DIR}"
+    RESULT_VARIABLE BASALT_PATCH_RESULT)
+  if(NOT BASALT_PATCH_RESULT EQUAL 0)
+    message(FATAL_ERROR "failed to apply ${BASALT_PATCH} to ${BASALT_SOURCE_DIR}")
+  endif()
+  message(STATUS "basalt: applied ${BASALT_PATCH}")
+else()
+  message(STATUS "basalt: patch already applied")
+endif()
+
 if(NOT DEFINED BASALT_MODELS)
   set(BASALT_MODELS "museglimmer" CACHE STRING "Basalt models to build (muse only needs museglimmer)")
 endif()

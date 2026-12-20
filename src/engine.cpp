@@ -8,6 +8,7 @@
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/spec/dflash2_block.hpp"
 #include "program/tokenizer/pretok_cased.hpp"
@@ -189,6 +190,7 @@ bool Engine::forward_prompt_chunk(const int32_t* tokens, int rows, int64_t pos0,
     const float qscale = g.q_scale / std::sqrt((float) g.hd);
 
     if (!stage_tokens_positions(tokens, rows, pos0)) return false;
+    basalt::kernels::PdlScope pdl(true, true);
     int32_t bounds[2] = {0, rows};
     cudaMemcpyAsync(S.bounds_dev, bounds, sizeof bounds, cudaMemcpyHostToDevice, stream);
 
@@ -304,6 +306,7 @@ bool Engine::forward_decode(const int32_t* tokens, int rows, int64_t pos0, std::
     const float qscale = g.q_scale / std::sqrt((float) g.hd);
 
     if (!stage_tokens_positions(tokens, rows, pos0)) return false;
+    basalt::kernels::PdlScope pdl(true, true);
     mm::embed_rows(m.embed.w, m.embed.scale, m.embed.rows, S.tok_dev, rows, E, g.eps, S.x, stream, true);
     const int64_t full_keys = full_keys_of(pos0 + rows - 1);
     bool act_is_attn_norm = false;
@@ -458,9 +461,13 @@ bool Engine::forward_decode(const int32_t* tokens, int rows, int64_t pos0, std::
                     c.fmt = wg::Format::Nvfp4;
                     c.K = E;
                     c.n = 1;
-                    c.m[0] = {m.draftw.fc[j].w, m.draftw.fc[j].rows, m.draftw.fc[j].scale, j == 0 ? S.dacc : S.tmp, E};
+                    const bool fuse_add = j > 0 && rows <= 8;
+                    if (fuse_add) c.epi = wg::Epilogue::Add;
+                    c.m[0] = {m.draftw.fc[j].w, m.draftw.fc[j].rows, m.draftw.fc[j].scale,
+                              (j == 0 || fuse_add) ? S.dacc : S.tmp, E};
                     wg::gemm(c, S.act, rows, S.ws, stream);
-                    if (j > 0) basalt::kernels::add_scaled(S.dacc, S.tmp, nullptr, (int64_t) rows * E, stream);
+                    if (j > 0 && !fuse_add)
+                        basalt::kernels::add_scaled(S.dacc, S.tmp, nullptr, (int64_t) rows * E, stream);
                 }
             }
         }
@@ -515,6 +522,7 @@ bool Engine::drafter_commit(const float* dacc, int n, int64_t pos, std::string& 
     std::vector<int32_t> p3((size_t) n * 3);
     for (int t = 0; t < n; ++t) p3[(size_t) t * 3] = p3[(size_t) t * 3 + 1] = p3[(size_t) t * 3 + 2] = (int32_t) (pos + t);
     cudaMemcpyAsync(S.dcpos, p3.data(), p3.size() * 4, cudaMemcpyHostToDevice, stream);
+    basalt::kernels::PdlScope pdl(true, true);
 
     const basalt::kernels::RopeSpec rope = draft_rope();
     for (int l = 0; l < D.n_layers; ++l) {
@@ -632,6 +640,7 @@ bool Engine::drafter_draft(int32_t anchor, int64_t pos, int max_drafts, int32_t*
     }
     cudaMemcpyAsync(S.dtok, ht, (size_t) B * 4, cudaMemcpyHostToDevice, stream);
     cudaMemcpyAsync(S.dbpos, hp, sizeof hp, cudaMemcpyHostToDevice, stream);
+    basalt::kernels::PdlScope pdl(true, true);
 
     // block input embeddings: the anchor and mask rows, without the model's embedding norm
     mm::embed_rows(m.embed.w, m.embed.scale, m.embed.rows, S.dtok, B, E, m.cfg.eps, S.dx, stream, false);
@@ -773,6 +782,13 @@ bool Engine::generate(const std::vector<int32_t>& prompt, int max_new, int spec_
     const bool greedy = opt.greedy || opt.temperature <= 0.0f;
     int spec = greedy ? spec_drafts : 0;
     if (!m.has_drafter) spec = 0;
+    // Verification computes at most 8 rows in one weight pass (the int8/mmvq window
+    // and wgemm n8 tile); deeper requests are capped to 7 drafts, and the 7th draft
+    // is dropped when rolling acceptance is too low to pay for the 8th row.
+    const int spec_cap = std::min(spec, 7);
+    int spec_eff = spec_cap;
+    int hist_acc[4] = {0, 0, 0, 0}, hist_nd[4] = {0, 0, 0, 0};
+    int hist_n = 0, hist_i = 0;
     int64_t pos = (int64_t) prompt.size();
     auto t2 = std::chrono::steady_clock::now();
 
@@ -784,10 +800,10 @@ bool Engine::generate(const std::vector<int32_t>& prompt, int max_new, int spec_
     auto at_limit = [&]() { return max_new > 0 && (int64_t) out_tokens.size() >= (int64_t) max_new; };
 
     while (!stop && !at_limit() && pos < m.context) {
-        bool can_draft = spec > 0 && m.has_drafter && pos >= 1 && (pos - 1) >= draft_from && pos <= draft_end &&
+        bool can_draft = spec_eff > 0 && m.has_drafter && pos >= 1 && (pos - 1) >= draft_from && pos <= draft_end &&
                          m.context - pos >= m.draftw.block;
         if (can_draft) {
-            int max_d = std::min({spec, 15, (int) (m.context - pos - 1)});
+            int max_d = std::min({spec_eff, 15, (int) (m.context - pos - 1)});
             if (max_d <= 0) can_draft = false;
             if (can_draft) {
                 int32_t drafts[16];
@@ -824,6 +840,17 @@ bool Engine::generate(const std::vector<int32_t>& prompt, int max_new, int spec_
                     stats.drafted += nd;
                     stats.accepted += acc;
                     stats.decoded_rows += T;
+                    if (spec_cap >= 7) {
+                        hist_acc[hist_i] = acc;
+                        hist_nd[hist_i] = nd;
+                        hist_i = (hist_i + 1) & 3;
+                        if (hist_n < 4) ++hist_n;
+                        if (hist_n >= 2) {
+                            int ha = 0, hd = 0;
+                            for (int hi = 0; hi < hist_n; ++hi) { ha += hist_acc[hi]; hd += hist_nd[hi]; }
+                            spec_eff = (ha * 4 < hd) ? 6 : spec_cap;
+                        }
+                    }
                     if (!cont || stop) break;
                     if (m.has_drafter) {
                         if (!drafter_commit(m.S.dacc, L, pos, err)) return false;

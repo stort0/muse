@@ -103,6 +103,9 @@ public:
 
     uint8_t* weights_arena = nullptr;
     size_t weights_bytes = 0;
+    void* embed_host = nullptr;      // mapped page-locked host copy of the token embedding
+    void* embed_dev = nullptr;       // device pointer to embed_host (UVA) for kernels
+    size_t embed_host_bytes = 0;
     float* scales_dev = nullptr;
     float* norms_dev = nullptr;
     size_t scale_count = 0, norm_count = 0;

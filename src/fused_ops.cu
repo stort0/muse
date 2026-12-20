@@ -1,4 +1,5 @@
 #include "fused_ops.hpp"
+#include "basalt/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
 
@@ -26,6 +27,8 @@ post_attn_norm_kernel(float* __restrict__ x, float* __restrict__ y,
                       const float* __restrict__ w_ffn, float eps_ffn, int width) {
     __shared__ float part[kThreads / 32];
     __shared__ float total;
+    basalt::kernels::pdl_launch_dependents();
+    basalt::kernels::pdl_wait();
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int r = blockIdx.x;
     float* xr = x + (size_t) r * width;
@@ -93,8 +96,8 @@ bool fused_post_attn_norm(float* x, float* y, const float* w_post, float eps_pos
                           const float* w_ffn, float eps_ffn, int rows, int width, void* stream) {
     if (!x || !y || !w_post || !w_ffn || rows <= 0) return false;
     if (width <= 0 || width > kAddHeld * kAddThreads || width > kHeld * kThreads) return false;
-    post_attn_norm_kernel<<<(unsigned) rows, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(
-        x, y, w_post, eps_post, w_ffn, eps_ffn, width);
+    basalt::kernels::launch_pdl(post_attn_norm_kernel, dim3((unsigned) rows), dim3(kThreads), 0,
+                                static_cast<cudaStream_t>(stream), x, y, w_post, eps_post, w_ffn, eps_ffn, width);
     return cudaGetLastError() == cudaSuccess;
 }
 

@@ -48,14 +48,11 @@ cmake --build build -j
   --image /path/to/image.png --max-tokens 64
 ```
 
-By default, generation length and image cell count are uncapped; pass
-`--max-tokens N` or `--image-max-tokens N` to impose a cap.
-
 ### bench
 
 ```bash
-./build/muse-bench model.muse --ctx 8192 --pp 512 --tg 128 --spec 6 \
-  --runs 5 --warmup 1 --label my-change --csv perf.csv
+./build/muse-bench model.muse --ctx 8192 --pp 512 --tg 128 --spec 7 \
+  --prompt-chunk 1024 --runs 5 --warmup 1 --label my-change --csv perf.csv
 # optional:
 #   --inputs prose,code,structured
 #   --profile (cudaProfilerStart/Stop for nsys/ncu)
@@ -104,22 +101,22 @@ Without `--nvfp4`, the BF16 model is used for everything, but the resulting mode
 
 > BASE AVAILABLE VRAM: `16217MiB`
 
-| configuration | weights | KV | draft rings | scratch | free VRAM |
-|---|---:|---:|---:|---:|---:|
-| ctx 8192, spec 0 | 12516.1 MiB | 113.3 MiB | 0 | 99.0 MiB | 2795 MiB |
-| ctx 8192, spec 6 | 14299.0 MiB | 113.3 MiB | 41.2 MiB | 103.8 MiB | 965 MiB |
-| ctx 131072, spec 6 | 14299.0 MiB | 552.1 MiB | 41.2 MiB | 103.8 MiB | 525 MiB |
-| ctx 262144, spec 0 | 12516.1 MiB | 1020.1 MiB | 0 | 99.0 MiB | 1887 MiB |
-| ctx 262144, spec 6 | 14299.0 MiB | 1020.1 MiB | 41.2 MiB | 103.8 MiB | 56.6 MiB |
+| configuration | weights | KV | draft rings | scratch |  free VRAM |
+|---    |---:|---:|---:|---:|---:|
+| ctx 8192, spec 0 | 11794.5 MiB | 146.2 MiB | 0 | 434.4 MiB | 3145.6 MiB |
+| ctx 8192, spec 6 | 13577.4 MiB | 146.2 MiB | 41.2 MiB | 507.5 MiB | 1247.6 MiB |
+| ctx 131072, spec 6 | 13577.4 MiB | 585.0 MiB | 41.2 MiB | 507.5 MiB | 809.6 MiB |
+| ctx 262144, spec 0 | 11794.5 MiB | 1053.0 MiB | 0 | 434.4 MiB | 2239.6 MiB |
+| ctx 262144, spec 6 | 13577.4 MiB | 1053.0 MiB | 41.2 MiB | 507.5 MiB | 341.6 MiB |
 
 “Free VRAM” is measured **after** the startup warmup (all runtime caches/modules loaded).
 
-Deterministic `muse-bench` results *(ctx 8192, pp 512, tg 128, spec 6, temp 0, median of
-5 runs)*:
+Deterministic `muse-bench` results *(ctx 8192, pp 2048, tg 128, spec 7, prompt chunk 1024,
+temp 0, median of 5 runs)*:
 
-| input | tok/s |
-|---|---:|
-| prose   | 87.83 |
-| code  | 271.36 |
-| structured  | 186.56 |
-| **geomean all**   | **164.44** |
+| input | pp tok/s | tg tok/s |
+|---|---:|---:|
+| prose   | 3437.79 | 89.98 |
+| code  | 3406.45 | 318.91 |
+| structured  | 3407.75 | 202.50 |
+| **geomean all**   | **3417.30** | **179.78** |
