@@ -1,0 +1,859 @@
+#include "session.hpp"
+
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
+#include "mmvq_iq_mma.hpp"
+#include "fused_ops.hpp"
+#include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/gqa_attn.hpp"
+#include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/prefill/fp4_dense.hpp"
+#include "basalt/spec/dflash2_block.hpp"
+#include "program/tokenizer/pretok_cased.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <set>
+#include <stdexcept>
+#include <tuple>
+
+namespace muse {
+
+namespace fp4d = basalt::prefill::fp4_dense;
+namespace mmq = basalt::prefill::mmq;
+namespace dflash2 = basalt::spec::dflash2;
+
+static void pretok_museglimmer(const char* text, size_t size, std::vector<size_t>& ends) {
+    basalt::program::tokenizer::pretok_cased(text, size, ends, {true, false});
+}
+
+void Engine::cleanup() {
+    if (stream) { cudaStreamSynchronize(stream); cudaStreamDestroy(stream); stream = nullptr; }
+    vision.reset();
+    m.destroy();
+}
+
+bool Engine::encode_image(const std::string& path, int max_image_tokens, std::vector<float>& rows, int& n_rows,
+                          std::string& err) {
+    if (!vision) vision = std::make_unique<VisionCpu>();
+    if (!vision->loaded() && !vision->load(m.man, max_image_tokens, err)) return false;
+    return vision->encode_file(path, rows, n_rows, err);
+}
+
+bool Engine::init(const std::string& manifest_path, int64_t ctx, int spec_drafts, int prompt_chunk, std::string& err) {
+    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) { err = "cannot create CUDA stream"; return false; }
+    if (!m.load(manifest_path, ctx, spec_drafts > 0, prompt_chunk, err)) return false;
+
+    basalt::kernels::iq_set_mmvq_mma(true);
+
+    std::string vj, mj, tj;
+    if (!read_blob(m.man, "vocab", vj, err) || !read_blob(m.man, "merges", mj, err) ||
+        !read_blob(m.man, "token_types", tj, err)) return false;
+    tokenizer.set_pretokenize(pretok_museglimmer);
+    tokenizer.set_ignore_merges(true);
+    if (!tokenizer.load(vj, mj, tj, tokenizer_error)) {
+        err = "tokenizer: " + tokenizer_error;
+        return false;
+    }
+
+    // initialize MMQ identity map
+    std::vector<int32_t> iota((size_t) m.S.max_rows);
+    for (int i = 0; i < m.S.max_rows; ++i) iota[(size_t) i] = i;
+    cudaMemcpyAsync(m.S.iota_dev, iota.data(), iota.size() * 4, cudaMemcpyHostToDevice, stream);
+    int32_t b[2] = {0, 0};
+    cudaMemcpyAsync(m.S.bounds_dev, b, sizeof b, cudaMemcpyHostToDevice, stream);
+
+    // All working arenas are allocated above.  Basalt still has two lazy paths: its MMQ
+    // stream-k scratch pool (sized by the chosen tile width, which depends on the row count)
+    // and CUDA module loading for kernels first launched during inference.  Exercise every
+    // path now so nothing is allocated or loaded after the reported free-VRAM line.
+    {
+        std::vector<int> rowset;
+        rowset.push_back(m.prompt_chunk);
+        for (int r = 121; r >= 1; r -= 8) {
+            if (r < m.prompt_chunk) rowset.push_back(r);
+        }
+        std::sort(rowset.begin(), rowset.end(), std::greater<int>());
+        rowset.erase(std::unique(rowset.begin(), rowset.end()), rowset.end());
+
+        std::set<std::tuple<int, int64_t, int64_t>> seen;
+        std::vector<const Linear*> unique;
+        for (int l = 0; l < m.cfg.n_layers; ++l) {
+            const Layer& L = m.layers[(size_t) l];
+            for (const Linear* x : {&L.gate, &L.up, &L.down}) {
+                if (x->kind == LinKind::Ggml && seen.insert({x->type, x->rows, x->cols}).second)
+                    unique.push_back(x);
+            }
+        }
+        for (int rows : rowset) {
+            int32_t bounds[2] = {0, rows};
+            cudaMemcpyAsync(m.S.bounds_dev, bounds, sizeof bounds, cudaMemcpyHostToDevice, stream);
+            for (const Linear* x : unique) {
+                float* dst = x->rows == m.cfg.n_ff ? m.S.gate : m.S.tmp;
+                mmq_run(*x, m.S.xq, dst, rows);
+            }
+        }
+        int32_t bounds[2] = {0, 0};
+        cudaMemcpyAsync(m.S.bounds_dev, bounds, sizeof bounds, cudaMemcpyHostToDevice, stream);
+
+        int32_t toks[16] = {};
+        if (!forward_prompt_chunk(toks, 1, 0, err)) return false;
+        if (m.has_drafter && !drafter_commit(m.S.dacc, 1, 0, err)) return false;
+        if (!forward_decode(toks, 16, 0, err)) return false;
+        if (m.has_drafter) {
+            if (!drafter_commit(m.S.dacc, 16, 0, err)) return false;
+            int32_t ids[16];
+            int n_ids = 0;
+            if (!drafter_draft(0, 16, 6, ids, n_ids, err)) return false;
+            draft_from = 0;
+            draft_end = 0;
+        }
+        SampleOptions gopt;
+        gopt.greedy = true;
+        std::vector<int32_t> picks;
+        if (!sample_rows(m.S.logits, 1, gopt, 0, picks, err)) return false;
+        SampleOptions sopt;
+        sopt.greedy = false;
+        sopt.temperature = 0.8f;
+        sopt.top_p = 0.95f;
+        sopt.top_k = 20.0f;
+        sopt.seed = 0;
+        if (!sample_rows(m.S.logits, 1, sopt, 0, picks, err)) return false;
+        cudaError_t ce = cudaDeviceSynchronize();
+        if (ce != cudaSuccess) { err = std::string("CUDA warmup: ") + cudaGetErrorString(ce); return false; }
+    }
+
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { err = std::string("CUDA init: ") + cudaGetErrorString(e); return false; }
+    m.print_memory("loaded");
+    return true;
+}
+
+mm::SegKv Engine::seg_of(int l) const {
+    const KvLayer& c = m.kv[(size_t) l];
+    mm::SegKv s;
+    s.k = c.k; s.v = c.v; s.cap = c.cap; s.cs = c.cs; s.vcs = c.vcs;
+    return s;
+}
+
+int64_t Engine::full_keys_of(int64_t last) const {
+    int64_t k = 1024;
+    while (k < last + 1) k <<= 1;
+    return k;
+}
+
+basalt::kernels::RopeSpec Engine::draft_rope() const {
+    basalt::kernels::RopeSpec r;
+    r.rot = m.draftw.hd;
+    r.theta = m.draftw.rope_base;
+    return r;
+}
+
+void Engine::mmq_run(const Linear& l, const void* xq, float* dst, int rows) {
+    mmq::Product p;
+    p.w = l.w;
+    p.type = l.type;
+    p.w_rows = l.rows;
+    p.w_cols = l.cols;
+    p.expert_bytes = mmq::matrix_bytes(l.type, l.rows, l.cols);
+    p.n = 1;
+    p.xq = xq;
+    p.bounds = m.S.bounds_dev;
+    p.ids = m.S.iota_dev;
+    p.total_rows = rows;
+    p.max_rows = rows;
+    p.opt_rows = 0;
+    p.dst = dst;
+    p.ld_dst = l.rows;
+    static_cast<mmq::Context*>(m.mmq_ctx)->run(p, stream);
+}
+
+bool Engine::stage_tokens_positions(const int32_t* tokens, int rows, int64_t pos0) {
+    std::vector<int32_t> pos((size_t) rows);
+    for (int i = 0; i < rows; ++i) pos[(size_t) i] = (int32_t) (pos0 + i);
+    cudaMemcpyAsync(m.S.tok_dev, tokens, (size_t) rows * 4, cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(m.S.pos_dev, pos.data(), (size_t) rows * 4, cudaMemcpyHostToDevice, stream);
+    return true;
+}
+
+bool Engine::forward_prompt_chunk(const int32_t* tokens, int rows, int64_t pos0, std::string& err,
+                                  const std::vector<ImageEmbedding>* images) {
+    const Config& g = m.cfg;
+    Scratch& S = m.S;
+    const int E = g.n_embd, F = g.n_ff;
+    const int64_t qd = S.qd, kd = S.kd, QG = S.QG;
+    const float qscale = g.q_scale / std::sqrt((float) g.hd);
+
+    if (!stage_tokens_positions(tokens, rows, pos0)) return false;
+    int32_t bounds[2] = {0, rows};
+    cudaMemcpyAsync(S.bounds_dev, bounds, sizeof bounds, cudaMemcpyHostToDevice, stream);
+
+    mm::embed_rows(m.embed.w, m.embed.scale, m.embed.rows, S.tok_dev, rows, E, g.eps, S.x, stream, true);
+    if (images) {
+        for (const ImageEmbedding& im : *images) {
+            const int64_t b = std::max<int64_t>(im.start, pos0);
+            const int64_t e = std::min<int64_t>(im.start + im.n_rows, pos0 + rows);
+            if (e <= b) continue;
+            const cudaError_t ce = cudaMemcpyAsync(S.x + (size_t) (b - pos0) * E,
+                                                   im.rows.data() + (size_t) (b - im.start) * E,
+                                                   (size_t) (e - b) * E * sizeof(float), cudaMemcpyHostToDevice, stream);
+            if (ce != cudaSuccess) {
+                err = std::string("image embedding upload: ") + cudaGetErrorString(ce);
+                return false;
+            }
+        }
+    }
+
+    for (int l = 0; l < g.n_layers; ++l) {
+        const Layer& L = m.layers[(size_t) l];
+
+        // attention: W4A4 NVFP4 products + tensor-core flash attention
+        fp4d::rms_norm_quantize(S.x, L.attn_norm, g.eps, rows, E, S.a4, S.gs, nullptr, stream);
+        fp4d::product(L.qgkv.w, L.qgkv.scale, QG, E, S.a4, S.gs, rows, S.qg, QG, false, stream);
+
+        mm::Prep p;
+        p.q = S.qg;
+        p.k = S.qg + 2 * qd;
+        p.v = S.qg + 2 * qd + kd;
+        p.ldq = p.ldk = p.ldv = QG;
+        p.pos = S.pos_dev;
+        p.q_scale = qscale;
+        p.rope = L.rope;
+        p.eps = g.eps;
+        p.sh = L.sh;
+        p.kv_type = L.kv_type;
+        p.q_out = S.qp;
+        p.kv.at.n = 0;
+        p.kv.c[0] = seg_of(l);
+        p.tree = nullptr;
+        p.warm_keys = 0;
+        mm::attn_prep(p, rows, stream);
+
+        mm::AttnPrompt a;
+        a.q = S.qp;
+        a.pos0 = pos0;
+        a.gate = S.qg + qd;
+        a.ld_gate = QG;
+        a.sh = L.sh;
+        a.kv_type = L.kv_type;
+        a.kv = seg_of(l);
+        a.out = S.att;
+        mm::attn_prompt(a, rows, stream);
+
+        fp4d::quantize(S.att, rows, qd, qd, S.a4, S.gs, stream);
+        fp4d::product(L.o.w, L.o.scale, E, qd, S.a4, S.gs, rows, S.tmp, E, false, stream);
+        mm::add_norm(S.x, S.tmp, L.post_attn, g.post_eps, rows, E, stream);
+
+        // MLP: IQ3_S / IQ3_XXS / Q4_K through MMQ, fused SwiGLU + q8_1 requant
+        basalt::kernels::rms_norm_rows(S.x, L.ffn_norm, S.tmp, rows, E, g.eps, stream);
+        if (L.gate.kind == LinKind::Ggml) {
+            mmq::quantize(S.tmp, nullptr, S.xq, L.gate.type, E, E, rows, stream);
+                mmq_run(L.gate, S.xq, S.gate, rows);
+            if (L.up.type != L.gate.type) mmq::quantize(S.tmp, nullptr, S.xq, L.up.type, E, E, rows, stream);
+            mmq_run(L.up, S.xq, S.up, rows);
+            // unclamped SwiGLU + quantization for the down matrix
+            mmq::swiglu_clamped_quantize(S.gate, S.up, S.xq, L.down.type, rows, F, 0.0f, stream, nullptr, true);
+            mmq_run(L.down, S.xq, S.tmp, rows);
+        } else {
+            // NVFP4 MLP fallback (W4A16 through wgemm): useful for validation against basalt
+            basalt::kernels::wgemm::pack(S.tmp, E, E, rows, S.act, stream);
+            wg::Call c;
+            c.fmt = wg::Format::Nvfp4;
+            c.K = E;
+            c.epi = wg::Epilogue::SwiGLU;
+            c.n = 2;
+            c.m[0] = {L.gate.w, L.gate.rows, L.gate.scale, S.gate, L.gate.rows};
+            c.m[1] = {L.up.w, L.up.rows, L.up.scale, nullptr, L.up.rows};
+            c.act_out = S.up;   // bf16 rows
+            wg::gemm(c, S.act, rows, S.ws, stream);
+            wg::Call d;
+            d.fmt = wg::Format::Nvfp4;
+            d.K = F;
+            d.n = 1;
+            d.m[0] = {L.down.w, L.down.rows, L.down.scale, S.tmp, L.down.rows};
+            wg::gemm(d, S.up, rows, S.ws, stream);
+        }
+        mm::add_norm(S.x, S.tmp, L.post_ffw, g.post_eps, rows, E, stream);
+        // drafter context taps
+        if (m.has_drafter) {
+            for (size_t j = 0; j < g.d_taps.size(); ++j) {
+                if (g.d_taps[j] != l) continue;
+                wg::pack(S.x, E, E, rows, S.act, stream);
+                wg::Call c;
+                c.fmt = wg::Format::Nvfp4;
+                c.K = E;
+                c.n = 1;
+                c.m[0] = {m.draftw.fc[j].w, m.draftw.fc[j].rows, m.draftw.fc[j].scale, j == 0 ? S.dacc : S.tmp, E};
+                wg::gemm(c, S.act, rows, S.ws, stream);
+                if (j > 0) basalt::kernels::add_scaled(S.dacc, S.tmp, nullptr, (int64_t) rows * E, stream);
+            }
+        }
+    }
+    return true;
+}
+
+bool Engine::forward_decode(const int32_t* tokens, int rows, int64_t pos0, std::string&) {
+    const Config& g = m.cfg;
+    Scratch& S = m.S;
+    const int E = g.n_embd, F = g.n_ff;
+    const int64_t qd = S.qd, kd = S.kd, QG = S.QG;
+    const float qscale = g.q_scale / std::sqrt((float) g.hd);
+
+    if (!stage_tokens_positions(tokens, rows, pos0)) return false;
+    mm::embed_rows(m.embed.w, m.embed.scale, m.embed.rows, S.tok_dev, rows, E, g.eps, S.x, stream, true);
+    const int64_t full_keys = full_keys_of(pos0 + rows - 1);
+    bool act_is_attn_norm = false;
+
+    for (int l = 0; l < g.n_layers; ++l) {
+        const Layer& L = m.layers[(size_t) l];
+
+        if (!act_is_attn_norm)
+            wg::norm_pack(S.x, L.attn_norm, g.eps, E, rows, S.act, nullptr, stream);
+        act_is_attn_norm = false;
+        {
+            wg::Call c;
+            c.fmt = wg::Format::Nvfp4;
+            c.K = E;
+            c.n = 1;
+            c.m[0] = {L.qgkv.w, L.qgkv.rows, L.qgkv.scale, S.qg, QG};
+            wg::gemm(c, S.act, rows, S.ws, stream);
+        }
+
+        mm::Prep p;
+        p.q = S.qg;
+        p.k = S.qg + 2 * qd;
+        p.v = S.qg + 2 * qd + kd;
+        p.ldq = p.ldk = p.ldv = QG;
+        p.pos = S.pos_dev;
+        p.q_scale = qscale;
+        p.rope = L.rope;
+        p.eps = g.eps;
+        p.sh = L.sh;
+        p.kv_type = L.kv_type;
+        p.q_out = S.qp;
+        p.kv.at.n = 0;
+        p.kv.c[0] = seg_of(l);
+        p.tree = nullptr;
+        p.warm_keys = 8192;
+        mm::attn_prep(p, rows, stream);
+
+        mm::Attn a;
+        a.q = S.qp;
+        a.pos = S.pos_dev;
+        a.gate = S.qg + qd;
+        a.ld_gate = QG;
+        a.sh = L.sh;
+        a.kv_type = L.kv_type;
+        mm::KvSegs kvs;
+        kvs.at.n = 0;
+        kvs.c[0] = seg_of(l);
+        a.kv = kvs;
+        a.max_keys = L.sh.window > 0 ? L.sh.window : full_keys;
+        a.scratch = S.attn_scratch;
+        a.act = S.act;
+        a.tree = nullptr;
+        mm::attn_decode(a, rows, stream);
+        {
+            wg::Call c;
+            c.fmt = wg::Format::Nvfp4;
+            c.K = qd;
+            c.n = 1;
+            c.m[0] = {L.o.w, L.o.rows, L.o.scale, S.tmp, E};
+            wg::gemm(c, S.act, rows, S.ws, stream);
+        }
+        if (L.gate.kind == LinKind::Ggml) {
+            if (!fused_post_attn_norm(S.x, S.tmp, L.post_attn, g.post_eps, L.ffn_norm, g.eps,
+                                      rows, E, stream)) {
+                mm::add_norm(S.x, S.tmp, L.post_attn, g.post_eps, rows, E, stream);
+                basalt::kernels::rms_norm_rows(S.x, L.ffn_norm, S.tmp, rows, E, g.eps, stream);
+            }
+            basalt::kernels::quantize_q8_1_rows(S.tmp, rows, E, S.xq_dec_e, stream);
+            auto mlp_mmvq = [&](const Linear& L, const void* xq, float* dst) {
+                if (rows > 1) {
+                    const size_t xrow = (size_t) (L.cols / 32) * 36;
+                    if (L.type == 23) {
+                        for (int c0 = 0; c0 < rows; c0 += 8) {
+                            const int nc = std::min(8, rows - c0);
+                            if (nc >= 2 && mmvq_iq4xs_mma(L.w, (const uint8_t*) xq + (size_t) c0 * xrow,
+                                                           dst + (size_t) c0 * L.rows, (int) L.cols,
+                                                           (int) L.rows, nc, stream))
+                                continue;
+                            basalt::kernels::iq_mmvq(L.type, L.w, (const uint8_t*) xq + (size_t) c0 * xrow, dst + (size_t) c0 * L.rows,
+                                                     (int) L.cols, (int) L.rows, nc, stream);
+                        }
+                        return;
+                    }
+                    if (L.type == 21) {
+                        for (int c0 = 0; c0 < rows; c0 += 8) {
+                            const int nc = std::min(8, rows - c0);
+                            if (nc >= 2 && mmvq_iq3s_mma(L.w, (const uint8_t*) xq + (size_t) c0 * xrow,
+                                                          dst + (size_t) c0 * L.rows, (int) L.cols,
+                                                          (int) L.rows, nc, stream))
+                                continue;
+                            basalt::kernels::iq_mmvq(L.type, L.w, (const uint8_t*) xq + (size_t) c0 * xrow, dst + (size_t) c0 * L.rows,
+                                                     (int) L.cols, (int) L.rows, nc, stream);
+                        }
+                        return;
+                    }
+                    if (L.type == 18) {
+                        for (int c0 = 0; c0 < rows; c0 += 8) {
+                            const int nc = std::min(8, rows - c0);
+                            if (nc >= 2 && mmvq_iq3xxs_mma(L.w, (const uint8_t*) xq + (size_t) c0 * xrow,
+                                                            dst + (size_t) c0 * L.rows, (int) L.cols,
+                                                            (int) L.rows, nc, stream))
+                                continue;
+                            basalt::kernels::iq_mmvq(L.type, L.w, (const uint8_t*) xq + (size_t) c0 * xrow, dst + (size_t) c0 * L.rows,
+                                                     (int) L.cols, (int) L.rows, nc, stream);
+                        }
+                        return;
+                    }
+                }
+                basalt::kernels::iq_mmvq(L.type, L.w, xq, dst, (int) L.cols, (int) L.rows, rows, stream);
+            };
+            mlp_mmvq(L.gate, S.xq_dec_e, S.gate);
+            mlp_mmvq(L.up, S.xq_dec_e, S.up);
+            basalt::kernels::native_swiglu_quantize_q8_1(S.gate, S.up, S.xq_dec_h, F, rows, stream);
+            mlp_mmvq(L.down, S.xq_dec_h, S.tmp);
+        } else {
+            mm::add_norm(S.x, S.tmp, L.post_attn, g.post_eps, rows, E, stream);
+            basalt::kernels::rms_norm_rows(S.x, L.ffn_norm, S.tmp, rows, E, g.eps, stream);
+            wg::pack(S.tmp, E, E, rows, S.act, stream);
+            wg::Call c;
+            c.fmt = wg::Format::Nvfp4;
+            c.K = E;
+            c.epi = wg::Epilogue::SwiGLU;
+            c.n = 2;
+            c.m[0] = {L.gate.w, L.gate.rows, L.gate.scale, S.gate, L.gate.rows};
+            c.m[1] = {L.up.w, L.up.rows, L.up.scale, nullptr, L.up.rows};
+            c.act_out = S.up;
+            wg::gemm(c, S.act, rows, S.ws, stream);
+            wg::Call d;
+            d.fmt = wg::Format::Nvfp4;
+            d.K = F;
+            d.n = 1;
+            d.m[0] = {L.down.w, L.down.rows, L.down.scale, S.tmp, L.down.rows};
+            wg::gemm(d, S.up, rows, S.ws, stream);
+        }
+        bool has_tap = false;
+        if (m.has_drafter) {
+            for (int tap : g.d_taps)
+                if (tap == l) { has_tap = true; break; }
+        }
+        if (!has_tap && l + 1 < g.n_layers) {
+            // add_norm + next layer's attn rms/norm_pack in one launch (same bits).
+            const Layer& next = m.layers[(size_t) l + 1];
+            mm::add_norm_pack(S.x, S.tmp, L.post_ffw, g.post_eps, next.attn_norm, g.eps, S.act, rows, E, stream);
+            act_is_attn_norm = true;
+        } else {
+            mm::add_norm(S.x, S.tmp, L.post_ffw, g.post_eps, rows, E, stream);
+            if (has_tap) {
+                for (size_t j = 0; j < g.d_taps.size(); ++j) {
+                    if (g.d_taps[j] != l) continue;
+                    wg::pack(S.x, E, E, rows, S.act, stream);
+                    wg::Call c;
+                    c.fmt = wg::Format::Nvfp4;
+                    c.K = E;
+                    c.n = 1;
+                    c.m[0] = {m.draftw.fc[j].w, m.draftw.fc[j].rows, m.draftw.fc[j].scale, j == 0 ? S.dacc : S.tmp, E};
+                    wg::gemm(c, S.act, rows, S.ws, stream);
+                    if (j > 0) basalt::kernels::add_scaled(S.dacc, S.tmp, nullptr, (int64_t) rows * E, stream);
+                }
+            }
+        }
+    }
+    head_from_x(S.x, rows, true);
+    return true;
+}
+
+bool Engine::head_from_x(const float* x_rows, int rows, bool softcap) {
+    const Config& g = m.cfg;
+    Scratch& S = m.S;
+    const int E = g.n_embd;
+    basalt::kernels::rms_norm_rows(x_rows, m.output_norm, S.tmp, rows, E, g.eps, stream);
+    wg::pack(S.tmp, E, E, rows, S.act, stream);
+    wg::Call c;
+    c.fmt = wg::Format::Nvfp4;
+    c.K = E;
+    c.n = 1;
+    c.m[0] = {m.head.w, m.head.rows, m.head.scale, S.hraw, m.head.rows};
+    wg::gemm(c, S.act, rows, S.ws, stream);
+    if (softcap) mm::softcap_rows(S.hraw, m.head.rows, rows, g.n_vocab, g.out_mult, g.softcap, S.logits, stream);
+    return true;
+}
+
+bool Engine::prefill(const int32_t* tokens, int64_t n, std::string& err, const std::vector<ImageEmbedding>* images) {
+    if (n <= 0) { err = "empty prompt"; return false; }
+    int64_t off = 0;
+    int last_rows = 0;
+    while (off < n) {
+        const int rows = (int) std::min<int64_t>(m.prompt_chunk, n - off);
+        if (!forward_prompt_chunk(tokens + off, rows, off, err, images)) return false;
+        if (m.has_drafter) {
+            if (!drafter_commit(m.S.dacc, rows, off, err)) return false;
+        }
+        last_rows = rows;
+        off += rows;
+    }
+    // logits of the last prompt token from the last chunk's residual
+    const int E = m.cfg.n_embd;
+    head_from_x(m.S.x + (size_t) (last_rows - 1) * E, 1, true);
+    return true;
+}
+
+bool Engine::drafter_commit(const float* dacc, int n, int64_t pos, std::string& err) {
+    if (!m.has_drafter || n <= 0) return true;
+    const DraftWeights& D = m.draftw;
+    Scratch& S = m.S;
+    const int E = m.cfg.n_embd;
+    const int kd = D.n_kv * D.hd;
+
+    wg::norm_pack(dacc, D.hidden_norm, D.eps, E, n, S.act, nullptr, stream);
+    std::vector<int32_t> p3((size_t) n * 3);
+    for (int t = 0; t < n; ++t) p3[(size_t) t * 3] = p3[(size_t) t * 3 + 1] = p3[(size_t) t * 3 + 2] = (int32_t) (pos + t);
+    cudaMemcpyAsync(S.dcpos, p3.data(), p3.size() * 4, cudaMemcpyHostToDevice, stream);
+
+    const basalt::kernels::RopeSpec rope = draft_rope();
+    for (int l = 0; l < D.n_layers; ++l) {
+        const DraftLayer& L = D.layers[(size_t) l];
+        wg::Call c;
+        c.fmt = wg::Format::Nvfp4;
+        c.K = E;
+        c.n = 2;
+        c.m[0] = {L.k.w, L.k.rows, L.k.scale, S.dck, kd};
+        c.m[1] = {L.v.w, L.v.rows, L.v.scale, S.dcv, kd};
+        wg::gemm(c, S.act, n, S.ws, stream);
+        basalt::kernels::attn_qk_prepare(nullptr, S.dck, S.dcv, nullptr, L.k_norm, D.eps, rope, S.dcpos, n, 0, D.n_kv,
+                                         nullptr, m.draft_ring_k[(size_t) l], m.draft_ring_v[(size_t) l], pos, stream,
+                                         D.hd, false, m.draft_ring_cap, nullptr);
+    }
+    if (pos == 0 || pos > draft_end || pos < draft_from) draft_from = pos;
+    draft_end = pos + n;
+    (void) err;
+    return true;
+}
+
+namespace {
+
+struct DraftOps {
+    const Model& m;
+    const DraftWeights& w;
+    void* abuf;
+    float* xn;
+    const wg::Workspace& ws;
+    cudaStream_t stream;
+
+    dflash2::LayerVecs layer(int l) const {
+        const DraftLayer& L = w.layers[(size_t) l];
+        return {L.attn_norm, L.ffn_norm, L.q_norm, L.k_norm, L.base_a, L.base_f};
+    }
+    int ff() const { return w.n_ff; }
+    const void* norm(dflash2::Kind, int, const float* x, const float* nw, int R) {
+        wg::norm_pack(x, nw, w.eps, m.cfg.n_embd, R, abuf, xn, stream);
+        return abuf;
+    }
+    const void* act(dflash2::Kind, int, const float* x, int cols, int R) {
+        wg::pack(x, cols, cols, R, abuf, stream);
+        return abuf;
+    }
+    void prod(dflash2::Kind k, int l, const void* a, float* y, int R) {
+        const DraftLayer& L = w.layers[(size_t) l];
+        wg::Call c;
+        if (k == dflash2::Kind::ConvA || k == dflash2::Kind::ConvF) {
+            const int64_t dyn = 4 * (int64_t) m.cfg.n_embd / w.conv_group;
+            c.fmt = wg::Format::Bf16;
+            c.K = m.cfg.n_embd;
+            c.n = 1;
+            c.m[0] = {reinterpret_cast<const uint8_t*>(k == dflash2::Kind::ConvA ? L.conv_a : L.conv_f), dyn, nullptr, y, dyn};
+        } else {
+            const Linear& M = k == dflash2::Kind::O ? L.o : L.down;
+            c.fmt = wg::Format::Nvfp4;
+            c.K = M.cols;
+            c.n = 1;
+            c.m[0] = {M.w, M.rows, M.scale, y, M.rows};
+        }
+        wg::gemm(c, a, R, ws, stream);
+    }
+    void qkv(int l, const float*, const void* a, float* q, float* k, float* v, int R) {
+        const DraftLayer& L = w.layers[(size_t) l];
+        wg::Call c;
+        c.fmt = wg::Format::Nvfp4;
+        c.K = m.cfg.n_embd;
+        c.n = 3;
+        c.m[0] = {L.q.w, L.q.rows, L.q.scale, q, L.q.rows};
+        c.m[1] = {L.k.w, L.k.rows, L.k.scale, k, L.k.rows};
+        c.m[2] = {L.v.w, L.v.rows, L.v.scale, v, L.v.rows};
+        wg::gemm(c, a, R, ws, stream);
+    }
+    void swiglu(int l, const float*, const void* a, float* h, int R) {
+        const DraftLayer& L = w.layers[(size_t) l];
+        wg::Call c;
+        c.fmt = wg::Format::Nvfp4;
+        c.K = m.cfg.n_embd;
+        c.n = 2;
+        c.epi = wg::Epilogue::SwiGLU;
+        c.m[0] = {L.gate.w, L.gate.rows, L.gate.scale, h, L.gate.rows};
+        c.m[1] = {L.up.w, L.up.rows, L.up.scale, nullptr, L.up.rows};
+        wg::gemm(c, a, R, ws, stream);
+    }
+    void kv(int l, const void* a, float* k, float* v, int n) {
+        const DraftLayer& L = w.layers[(size_t) l];
+        wg::Call c;
+        c.fmt = wg::Format::Nvfp4;
+        c.K = m.cfg.n_embd;
+        c.n = 2;
+        c.m[0] = {L.k.w, L.k.rows, L.k.scale, k, L.k.rows};
+        c.m[1] = {L.v.w, L.v.rows, L.v.scale, v, L.v.rows};
+        wg::gemm(c, a, n, ws, stream);
+    }
+};
+
+}  // namespace
+
+bool Engine::drafter_draft(int32_t anchor, int64_t pos, int max_drafts, int32_t* out_ids, int& n_ids, std::string& err) {
+    n_ids = 0;
+    if (!m.has_drafter) return true;
+    const DraftWeights& D = m.draftw;
+    Scratch& S = m.S;
+    const int B = D.block;
+    const int E = m.cfg.n_embd;
+    if (B < 2 || B > S.draft_rows) { err = "bad drafter block"; return false; }
+    max_drafts = std::clamp(max_drafts, 1, B - 1);
+
+    int32_t ht[16];
+    int32_t hp[16 * 3];
+    ht[0] = anchor;
+    for (int i = 1; i < B; ++i) ht[i] = D.mask;
+    for (int i = 0; i < B; ++i) {
+        hp[i * 3] = hp[i * 3 + 1] = hp[i * 3 + 2] = (int32_t) (pos + i);
+    }
+    cudaMemcpyAsync(S.dtok, ht, (size_t) B * 4, cudaMemcpyHostToDevice, stream);
+    cudaMemcpyAsync(S.dbpos, hp, sizeof hp, cudaMemcpyHostToDevice, stream);
+
+    // block input embeddings: the anchor and mask rows, without the model's embedding norm
+    mm::embed_rows(m.embed.w, m.embed.scale, m.embed.rows, S.dtok, B, E, m.cfg.eps, S.dx, stream, false);
+
+    dflash2::Shape sh;
+    sh.H = E;
+    sh.n_head = D.n_head; sh.n_kv = D.n_kv; sh.head_dim = D.hd;
+    sh.conv_group = D.conv_group;
+    sh.ld_dyn = 4 * (int64_t) E / D.conv_group;
+    sh.window = D.window;
+    sh.eps = D.eps;
+    sh.rope = draft_rope();
+
+    dflash2::Scratch<float> sc;
+    sc.x = S.dx; sc.xn = S.dxn; sc.dyn = S.ddyn; sc.bh = S.dbh;
+    sc.bq = S.dbq; sc.bk = S.dck; sc.bv = S.dcv;
+    sc.bqo = S.dbqo; sc.battn = S.attn_scratch; sc.bao = S.dbao;
+    sc.tmp = S.dtmp; sc.h = S.dh; sc.bpos = S.dbpos;
+
+    dflash2::Seg sg;
+    sg.dk = m.draft_ring_k.data();
+    sg.dv = m.draft_ring_v.data();
+    sg.pos = pos;
+    sg.B = B;
+    sg.cap = m.draft_ring_cap;
+    sg.min_pos = std::clamp<int64_t>(draft_from, 0, pos);
+    sg.pos_dev = nullptr;
+
+    DraftOps ops{m, D, S.dact, S.dxn, S.ws, stream};
+    int r0[2] = {0, B};
+    dflash2::block_layers(ops, D.n_layers, sh, sc, &sg, 1, r0, B, m.draft_ring_cap, stream);
+
+    const int Rh = max_drafts;
+    wg::norm_pack(S.dx + E, D.norm, D.eps, E, Rh, S.dact, nullptr, stream);
+    {
+        wg::Call c;
+        c.fmt = wg::Format::Nvfp4;
+        c.K = E;
+        c.n = 1;
+        c.m[0] = {m.head.w, m.head.rows, m.head.scale, S.hraw, m.head.rows};
+        wg::gemm(c, S.dact, Rh, S.ws, stream);
+    }
+    {
+        wg::Call c;
+        c.fmt = wg::Format::Bf16;
+        c.K = E;
+        c.n = 1;
+        c.m[0] = {reinterpret_cast<const uint8_t*>(D.sel_h), D.rank, nullptr, S.dsel, D.rank};
+        wg::gemm(c, S.dact, Rh, S.ws, stream);
+    }
+    basalt::kernels::row_logprobs(S.hraw, Rh, m.cfg.n_vocab, S.dtok + 1, D.top_k, S.dlp, S.dlp_scratch, stream, m.head.rows);
+    basalt::kernels::CandidateDraw draw;
+    basalt::kernels::candidate_path(S.dlp, basalt::kernels::kLogprobStride, D.top_k, S.dsel, D.pred, D.succ, D.rank,
+                                    S.dtok, Rh, S.dids, S.dconf, draw, stream, nullptr, nullptr, S.dpairs);
+    cudaMemcpyAsync(out_ids, S.dids, (size_t) Rh * 4, cudaMemcpyDeviceToHost, stream);
+    cudaError_t ce = cudaStreamSynchronize(stream);
+    if (ce != cudaSuccess) { err = std::string("drafter: ") + cudaGetErrorString(ce); return false; }
+    n_ids = Rh;
+    return true;
+}
+
+bool Engine::sample_rows(const float* logits, int rows, const SampleOptions& opt, uint64_t counter,
+                         std::vector<int32_t>& picks, std::string& err) {
+    basalt::kernels::SamplerParams sp;
+    if (opt.greedy || opt.temperature <= 0.0f) {
+        sp.greedy = true;
+        sp.temperature = 0.0f;
+    } else {
+        sp.greedy = false;
+        sp.temperature = opt.temperature;
+        sp.top_p = opt.top_p;
+        sp.top_k = (int) opt.top_k;
+        sp.seed = opt.seed;
+        sp.counter = counter;
+    }
+    basalt::kernels::sample_tokens(logits, rows, m.cfg.n_vocab, nullptr, 0, sp, m.S.pick_dev, stream);
+    picks.resize((size_t) rows);
+    cudaMemcpyAsync(picks.data(), m.S.pick_dev, (size_t) rows * 4, cudaMemcpyDeviceToHost, stream);
+    cudaError_t ce = cudaStreamSynchronize(stream);
+    if (ce != cudaSuccess) { err = std::string("sample: ") + cudaGetErrorString(ce); return false; }
+    return true;
+}
+
+bool Engine::score_tokens(const int32_t* tokens, int64_t n, double& nll, int64_t& scored, std::string& err) {
+    nll = 0.0;
+    scored = 0;
+    if (n < 2) { err = "score needs at least two tokens"; return false; }
+    if (n > m.context) { err = "score input does not fit in context"; return false; }
+    const int V = m.cfg.n_vocab;
+    std::vector<float> row((size_t) 16 * V);
+    for (int64_t t0 = 0; t0 < n; t0 += 16) {
+        const int T = (int) std::min<int64_t>(16, n - t0);
+        if (!forward_decode(tokens + t0, T, t0, err)) return false;
+        cudaError_t ce = cudaStreamSynchronize(stream);
+        if (ce != cudaSuccess) { err = std::string("score sync: ") + cudaGetErrorString(ce); return false; }
+        ce = cudaMemcpy(row.data(), m.S.logits, (size_t) T * V * 4, cudaMemcpyDeviceToHost);
+        if (ce != cudaSuccess) { err = std::string("score copy: ") + cudaGetErrorString(ce); return false; }
+        for (int r = 0; r < T; ++r) {
+            const int64_t idx = t0 + r + 1;
+            if (idx >= n) break;
+            const float* lg = row.data() + (size_t) r * V;
+            float mx = -1e30f;
+            for (int i = 0; i < V; ++i) if (lg[i] > mx) mx = lg[i];
+            double sum = 0.0;
+            for (int i = 0; i < V; ++i) sum += std::exp((double) (lg[i] - mx));
+            const int tok = tokens[idx];
+            const double lp = (double) lg[tok] - (double) mx - std::log(sum);
+            nll += -lp;
+            ++scored;
+        }
+    }
+    return true;
+}
+
+bool Engine::generate(const std::vector<int32_t>& prompt, int max_new, int spec_drafts, const SampleOptions& opt,
+                      bool stop_eos, std::vector<int32_t>& out_tokens, GenStats& stats, std::string& err,
+                      const std::vector<ImageEmbedding>* images, const std::vector<int32_t>* stop_tokens,
+                      const std::function<void(int32_t)>& on_token) {
+    out_tokens.clear();
+    stats = GenStats{};
+    stats.prompt_tokens = (int64_t) prompt.size();
+    if (prompt.empty()) { err = "empty prompt"; return false; }
+    if ((int64_t) prompt.size() + 1 > m.context) { err = "prompt does not fit in context"; return false; }
+    if (max_new < 0) max_new = 0;  // <= 0 means uncapped (bounded only by stop/context)
+
+    auto t0 = std::chrono::steady_clock::now();
+    if (!prefill(prompt.data(), (int64_t) prompt.size(), err, images)) return false;
+
+    uint64_t sample_counter = 0;
+    std::vector<int32_t> picks;
+    if (!sample_rows(m.S.logits, 1, opt, sample_counter++, picks, err)) return false;
+    int32_t cur = picks[0];
+    out_tokens.push_back(cur);
+    if (on_token) on_token(cur);
+    stats.generated = 1;
+    auto t1 = std::chrono::steady_clock::now();
+    stats.prompt_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+    const bool greedy = opt.greedy || opt.temperature <= 0.0f;
+    int spec = greedy ? spec_drafts : 0;
+    if (!m.has_drafter) spec = 0;
+    int64_t pos = (int64_t) prompt.size();
+    auto t2 = std::chrono::steady_clock::now();
+
+    auto is_stop_tok = [&](int32_t t) {
+        if (stop_tokens) return std::find(stop_tokens->begin(), stop_tokens->end(), t) != stop_tokens->end();
+        return stop_eos && t == m.cfg.eos_id;
+    };
+    bool stop = is_stop_tok(cur);
+    auto at_limit = [&]() { return max_new > 0 && (int64_t) out_tokens.size() >= (int64_t) max_new; };
+
+    while (!stop && !at_limit() && pos < m.context) {
+        bool can_draft = spec > 0 && m.has_drafter && pos >= 1 && (pos - 1) >= draft_from && pos <= draft_end &&
+                         m.context - pos >= m.draftw.block;
+        if (can_draft) {
+            int max_d = std::min({spec, 15, (int) (m.context - pos - 1)});
+            if (max_d <= 0) can_draft = false;
+            if (can_draft) {
+                int32_t drafts[16];
+                int nd = 0;
+                if (!drafter_draft(cur, pos, max_d, drafts, nd, err)) return false;
+                if (nd <= 0) can_draft = false;
+                if (can_draft) {
+                    int32_t win[16];
+                    int T = nd + 1;
+                    win[0] = cur;
+                    for (int i = 0; i < nd; ++i) win[1 + i] = drafts[i];
+                    if (!forward_decode(win, T, pos, err)) return false;
+                    if (!sample_rows(m.S.logits, T, opt, sample_counter++, picks, err)) return false;
+                    int acc = 0;
+                    while (acc < nd && picks[(size_t) acc] == drafts[acc]) ++acc;
+                    int32_t next_token = (acc < nd) ? picks[(size_t) acc] : picks[(size_t) nd];
+                    const int L = acc + 1;
+                    bool cont = true;
+                    for (int j = 0; j < acc && cont; ++j) {
+                        out_tokens.push_back(drafts[j]);
+                        if (on_token) on_token(drafts[j]);
+                        ++stats.generated;
+                        if (is_stop_tok(drafts[j])) stop = true;
+                        if (at_limit()) cont = false;
+                    }
+                    if (cont && !stop) {
+                        out_tokens.push_back(next_token);
+                        if (on_token) on_token(next_token);
+                        ++stats.generated;
+                        if (is_stop_tok(next_token)) stop = true;
+                        if (at_limit()) cont = false;
+                    }
+                    ++stats.rounds;
+                    stats.drafted += nd;
+                    stats.accepted += acc;
+                    stats.decoded_rows += T;
+                    if (!cont || stop) break;
+                    if (m.has_drafter) {
+                        if (!drafter_commit(m.S.dacc, L, pos, err)) return false;
+                    }
+                    pos += L;
+                    cur = next_token;
+                    continue;
+                }
+            }
+        }
+        // plain one-token step
+        if (!forward_decode(&cur, 1, pos, err)) return false;
+        if (!sample_rows(m.S.logits, 1, opt, sample_counter++, picks, err)) return false;
+        int32_t next_token = picks[0];
+        if (m.has_drafter) {
+            if (!drafter_commit(m.S.dacc, 1, pos, err)) return false;
+        }
+        pos += 1;
+        cur = next_token;
+        out_tokens.push_back(cur);
+        if (on_token) on_token(cur);
+        ++stats.generated;
+        ++stats.rounds;
+        stats.decoded_rows += 1;
+        if (is_stop_tok(cur)) stop = true;
+    }
+    auto t3 = std::chrono::steady_clock::now();
+    stats.decode_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
+    cudaStreamSynchronize(stream);
+    return true;
+}
+
+}  // namespace muse

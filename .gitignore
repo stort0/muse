@@ -1,0 +1,7 @@
+/build/
+/model.muse
+/work/
+__pycache__/
+*.pyc
+.*/
+perf.csv
