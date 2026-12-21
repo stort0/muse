@@ -55,7 +55,8 @@ public:
 
     bool prefill(const int32_t* tokens, int64_t n, std::string& err, const std::vector<ImageEmbedding>* images = nullptr);
     bool forward_prompt_chunk(const int32_t* tokens, int rows, int64_t pos0, std::string& err,
-                              const std::vector<ImageEmbedding>* images = nullptr, bool last_chunk = true);
+                              const std::vector<ImageEmbedding>* images = nullptr, bool last_chunk = true,
+                              bool taps = true);
     bool forward_decode(const int32_t* tokens, int rows, int64_t pos0, std::string& err);
     bool head_from_x(const float* x_rows, int rows, bool softcap);
 

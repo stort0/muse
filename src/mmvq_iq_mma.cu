@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
@@ -33,6 +34,10 @@ constexpr int kColWords = 148;  // 16 q8_1 blocks (144 words) padded to avoid ba
 
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
+                 "l"(src) : "memory");
+}
+__device__ __forceinline__ void cp16w(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
                  "l"(src) : "memory");
 }
 __device__ __forceinline__ void cp4(void* dst, const void* src) {
@@ -93,13 +98,13 @@ template<int MT, int NC8 = 1>
 struct XxsCfg {
     static constexpr int COLS = 8 * NC8;
     static constexpr int R = 16 * MT;
-    static constexpr int STAGES = (MT == 1 && NC8 == 1) ? 4 : ((MT == 2 && NC8 == 2) ? 3 : 2);
+    static constexpr int STAGES = (MT == 1 && NC8 == 1) ? 3 : ((MT == 2 && NC8 == 2) ? 3 : 2);
     static constexpr int BLK = 98;
     static constexpr int SEG = 2 * BLK;               // 196 bytes per row per slot
     static constexpr int WBYTES = R * SEG;
     static constexpr int SLOT = WBYTES + COLS * kColWords * 4;
     static constexpr int RING = STAGES * SLOT;
-    static constexpr int SMEM = RING + 256 * 4 + 256; // IQ3_XXS grid + sign nibble LUT
+    static constexpr int SMEM = RING + 256 * 4;       // IQ3_XXS grid
 };
 static_assert(XxsCfg<1>::SMEM <= 48 * 1024 && XxsCfg<2>::SMEM <= 48 * 1024);
 static_assert(XxsCfg<1, 2>::SMEM <= 48 * 1024 && XxsCfg<2, 2>::SMEM <= 48 * 1024 && XxsCfg<4, 2>::SMEM <= 48 * 1024 && XxsCfg<3, 2>::SMEM <= 48 * 1024);
@@ -122,7 +127,7 @@ __device__ __forceinline__ void issue_w_iq4(uint8_t* ring, const uint8_t* W, siz
     for (int k = tid; k < MT * SEG; k += 256) {
         int t = 0, q = k;
         if constexpr (MT > 1) { if (k >= SEG) { t = k / SEG; q = k - t * SEG; } }
-        cp16(d + t * W16 + q * 16, W + (size_t) (tile0 + t) * (rb * 16) + (size_t) c * W16 + q * 16);
+        cp16w(d + t * W16 + q * 16, W + (size_t) (tile0 + t) * (rb * 16) + (size_t) c * W16 + q * 16);
     }
 }
 
@@ -138,7 +143,7 @@ __device__ __forceinline__ void issue_w_xxs(uint8_t* ring, const uint8_t* W, siz
     for (int k = tid; k < MT * SEG; k += 256) {
         int t = 0, q = k;
         if constexpr (MT > 1) { if (k >= SEG) { t = k / SEG; q = k - t * SEG; } }
-        cp16(d + t * W16 + q * 16, W + (size_t) (tile0 + t) * (rb * 16) + (size_t) c * W16 + q * 16);
+        cp16w(d + t * W16 + q * 16, W + (size_t) (tile0 + t) * (rb * 16) + (size_t) c * W16 + q * 16);
     }
 }
 
@@ -194,13 +199,14 @@ __device__ __forceinline__ uint32_t signed_grid(uint32_t g, int nib) {
     return (g ^ m) + b;
 }
 __device__ __forceinline__ void decode_xxs(const uint8_t* cr, int s, int w, int t, const uint32_t* grid,
-                                            const uint8_t* nib_lut, uint32_t& lo, uint32_t& hi, int& ls, float& dw) {
+                                            uint32_t& lo, uint32_t& hi, int& ls, float& dw) {
     // Tiled chunk-row layout: d[2] | aux[2][8] | idx[2][64].
     const uint32_t aux = *reinterpret_cast<const uint32_t*>(cr + 4 + 32 * s + 4 * w);
     const uint32_t pair = *reinterpret_cast<const uint16_t*>(cr + 68 + 64 * s + 8 * w + 2 * t);
-    const int sh = 7 * (t >> 1), sel = (t & 1) << 7;
-    const int nl = nib_lut[sel | ((aux >> sh) & 127u)];
-    const int nh = nib_lut[sel | ((aux >> (sh + 14)) & 127u)];
+    const int sh = 7 * (t >> 1);
+    const uint32_t v0 = (aux >> sh) & 127u, v1 = (aux >> (sh + 14)) & 127u;
+    const int nl = (t & 1) ? (int) ((v0 >> 4) | ((__popc(v0) & 1u) << 3)) : (int) (v0 & 15u);
+    const int nh = (t & 1) ? (int) ((v1 >> 4) | ((__popc(v1) & 1u) << 3)) : (int) (v1 & 15u);
     lo = signed_grid(grid[pair & 0xffu], nl);
     hi = signed_grid(grid[pair >> 8], nh);
     ls = (int) (aux >> 28);
@@ -209,7 +215,7 @@ __device__ __forceinline__ void decode_xxs(const uint8_t* cr, int s, int w, int 
 
 template<int MT, int TYPE, int IIB, int NC8 = 1>
 __device__ __forceinline__ void mma_slot(float (&acc)[MT][NC8][4][4], const uint8_t* slot_w, const uint8_t* slot_x,
-                                         const uint32_t* s_grid, const uint8_t* nib_lut, uint32_t t0, uint32_t t1,
+                                         const uint32_t* s_grid, uint32_t t0, uint32_t t1,
                                          uint32_t t2, uint32_t t3, int ncols, int w, int g, int t) {
     constexpr int SEG = TYPE == 0 ? Iq4Cfg<MT, NC8>::SEG : XxsCfg<MT, NC8>::SEG;
     constexpr int BLK = TYPE == 0 ? Iq4Cfg<MT, NC8>::BLK : XxsCfg<MT, NC8>::BLK;
@@ -231,7 +237,7 @@ __device__ __forceinline__ void mma_slot(float (&acc)[MT][NC8][4][4], const uint
                 for (int h = 0; h < 2; ++h) {
                     const uint8_t* cr = slot_w + (16 * mt + 8 * h + g) * SEG;
                     if (TYPE == 0) decode_iq4(cr + s * BLK, w, t, t0, t1, t2, t3, a[h], a[2 + h], ls[h], dw[h]);
-                    else decode_xxs(cr, s, w, t, s_grid, nib_lut, a[h], a[2 + h], ls[h], dw[h]);
+                    else decode_xxs(cr, s, w, t, s_grid, a[h], a[2 + h], ls[h], dw[h]);
                 }
                 int si[4];
                 mma_s8(si, a, b0, b1);
@@ -246,6 +252,19 @@ __device__ __forceinline__ void mma_slot(float (&acc)[MT][NC8][4][4], const uint
                 }
             }
         } else {
+            uint32_t b0v[NC8], b1v[NC8];
+            float d8av[NC8], d8bv[NC8];
+#pragma unroll
+            for (int cg = 0; cg < NC8; ++cg) {
+                const uint32_t* xp = reinterpret_cast<const uint32_t*>(
+                    slot_x + (g + 8 * cg) * kColWords * 4 + ib * 36);
+                b0v[cg] = xp[1 + t];
+                b1v[cg] = xp[5 + t];
+                d8av[cg] = __low2float(*reinterpret_cast<const half2*>(
+                    slot_x + (2 * t + 8 * cg) * kColWords * 4 + ib * 36));
+                d8bv[cg] = __low2float(*reinterpret_cast<const half2*>(
+                    slot_x + (2 * t + 1 + 8 * cg) * kColWords * 4 + ib * 36));
+            }
 #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
                 uint32_t a[4];
@@ -255,26 +274,19 @@ __device__ __forceinline__ void mma_slot(float (&acc)[MT][NC8][4][4], const uint
                 for (int h = 0; h < 2; ++h) {
                     const uint8_t* cr = slot_w + (16 * mt + 8 * h + g) * SEG;
                     if (TYPE == 0) decode_iq4(cr + s * BLK, w, t, t0, t1, t2, t3, a[h], a[2 + h], ls[h], dw[h]);
-                    else decode_xxs(cr, s, w, t, s_grid, nib_lut, a[h], a[2 + h], ls[h], dw[h]);
+                    else decode_xxs(cr, s, w, t, s_grid, a[h], a[2 + h], ls[h], dw[h]);
                 }
 #pragma unroll
                 for (int cg = 0; cg < NC8; ++cg) {
-                    const uint32_t* xp = reinterpret_cast<const uint32_t*>(
-                        slot_x + (g + 8 * cg) * kColWords * 4 + ib * 36);
-                    const uint32_t b0 = xp[1 + t], b1 = xp[5 + t];
-                    const float d8a = __low2float(*reinterpret_cast<const half2*>(
-                        slot_x + (2 * t + 8 * cg) * kColWords * 4 + ib * 36));
-                    const float d8b = __low2float(*reinterpret_cast<const half2*>(
-                        slot_x + (2 * t + 1 + 8 * cg) * kColWords * 4 + ib * 36));
                     int si[4];
-                    mma_s8(si, a, b0, b1);
+                    mma_s8(si, a, b0v[cg], b1v[cg]);
                     const int lf0 = 2 * ls[0] + 1, lf1 = 2 * ls[1] + 1;
 #pragma unroll
                     for (int q = 0; q < 4; ++q) {
                         int sumi = si[q];
                         if (TYPE == 0) sumi *= ls[q >> 1];
                         else sumi = ((q < 2 ? lf0 : lf1) * sumi) / 4;
-                        const float d = dw[q >> 1] * ((q & 1) ? d8b : d8a);
+                        const float d = dw[q >> 1] * ((q & 1) ? d8bv[cg] : d8av[cg]);
                         acc[mt][cg][IIB + s][q] += d * sumi;
                     }
                 }
@@ -298,15 +310,13 @@ mmvq_iq_mma_kernel(const uint8_t* __restrict__ W, const uint8_t* __restrict__ W1
     constexpr int WBYTES = R * SEG;
     constexpr int SLOT = WBYTES + COLS * kColWords * 4;
     constexpr int RING = STAGES * SLOT;
-    constexpr int SMEM = RING + (TYPE == 1 ? 256 * 4 + 256 : 0);
+    constexpr int SMEM = RING + (TYPE == 1 ? 256 * 4 : 0);
 
     __shared__ __align__(16) uint8_t s_buf[SMEM];
     uint32_t* s_grid = TYPE == 1 ? reinterpret_cast<uint32_t*>(s_buf + RING) : nullptr;
-    uint8_t* s_nib = TYPE == 1 ? s_buf + RING + 256 * 4 : nullptr;
     if (TYPE == 1) {
         const int tid = threadIdx.x;
         if (tid < 256) s_grid[tid] = iq3xxs_grid[tid];
-        if (tid < 256) s_nib[tid] = (ksigns_iq2xs[tid & 127] >> (4 * (tid >> 7))) & 15;
     }
 
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
@@ -365,9 +375,9 @@ mmvq_iq_mma_kernel(const uint8_t* __restrict__ W, const uint8_t* __restrict__ W1
         const uint8_t* slot_w = s_buf + (c % STAGES) * SLOT;
         const uint8_t* slot_x = slot_w + WBYTES;
         if (c & 1)
-            mma_slot<MT, TYPE, 2, NC8>(acc, slot_w, slot_x, s_grid, s_nib, t0, t1, t2, t3, ncols, w, g, t);
+            mma_slot<MT, TYPE, 2, NC8>(acc, slot_w, slot_x, s_grid, t0, t1, t2, t3, ncols, w, g, t);
         else
-            mma_slot<MT, TYPE, 0, NC8>(acc, slot_w, slot_x, s_grid, s_nib, t0, t1, t2, t3, ncols, w, g, t);
+            mma_slot<MT, TYPE, 0, NC8>(acc, slot_w, slot_x, s_grid, t0, t1, t2, t3, ncols, w, g, t);
     }
     cp_wait_all();
     __syncthreads();
@@ -471,6 +481,18 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][NC8][4][4], const uint8
                 }
             }
         } else {
+            uint32_t b0v[NC8], b1v[NC8];
+            float d8av[NC8], d8bv[NC8];
+#pragma unroll
+            for (int cg = 0; cg < NC8; ++cg) {
+                const uint32_t* xp = sx + (g + 8 * cg) * kS3ColWords + 9 * k;
+                b0v[cg] = xp[1 + t];
+                b1v[cg] = xp[5 + t];
+                d8av[cg] = __low2float(*reinterpret_cast<const half2*>(
+                    sx + (2 * t + 8 * cg) * kS3ColWords + 9 * k));
+                d8bv[cg] = __low2float(*reinterpret_cast<const half2*>(
+                    sx + (2 * t + 1 + 8 * cg) * kS3ColWords + 9 * k));
+            }
 #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
                 uint32_t a[4];
@@ -481,18 +503,12 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][NC8][4][4], const uint8
                     m3_decode(slot + (16 * mt + 8 * h + g) * kS3Seg, s, w, t, s_grid, a[h], a[2 + h], ls[h], dw[h]);
 #pragma unroll
                 for (int cg = 0; cg < NC8; ++cg) {
-                    const uint32_t* xp = sx + (g + 8 * cg) * kS3ColWords + 9 * k;
-                    const uint32_t b0 = xp[1 + t], b1 = xp[5 + t];
-                    const float d8a = __low2float(*reinterpret_cast<const half2*>(
-                        sx + (2 * t + 8 * cg) * kS3ColWords + 9 * k));
-                    const float d8b = __low2float(*reinterpret_cast<const half2*>(
-                        sx + (2 * t + 1 + 8 * cg) * kS3ColWords + 9 * k));
                     int si[4];
-                    mma_s8(si, a, b0, b1);
+                    mma_s8(si, a, b0v[cg], b1v[cg]);
 #pragma unroll
                     for (int q = 0; q < 4; ++q) {
                         int sumi = si[q] * ls[q >> 1];
-                        const float d = dw[q >> 1] * ((q & 1) ? d8b : d8a);
+                        const float d = dw[q >> 1] * ((q & 1) ? d8bv[cg] : d8av[cg]);
                         acc[mt][cg][IIB + s][q] += d * sumi;
                     }
                 }
@@ -502,7 +518,7 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][NC8][4][4], const uint8
 }
 
 template<int MT, bool DUAL = false, int NC8 = 1>
-__global__ void __launch_bounds__(256, MT >= 3 ? 1 : (NC8 == 1 ? 3 : 2))
+__global__ void __launch_bounds__(256, MT >= 3 ? 1 : (MT == 1 ? 4 : (NC8 == 1 ? 3 : 2)))
 mmvq_iq3s_mma_kernel(const uint8_t* __restrict__ W, const uint8_t* __restrict__ W1, size_t rb,
                      const block_q8_1* __restrict__ X, float* __restrict__ y, float* __restrict__ y1,
                      int n_in, int n_out, int ncols) {
@@ -533,7 +549,7 @@ mmvq_iq3s_mma_kernel(const uint8_t* __restrict__ W, const uint8_t* __restrict__ 
         for (int k = tid; k < MT * SEG; k += 256) {
             int t = 0, q = k;
             if constexpr (MT > 1) { if (k >= SEG) { t = k / SEG; q = k - t * SEG; } }
-            cp16(d + t * W16 + q * 16, Wk + (size_t) (tile0 + t) * (rb * 16) + (size_t) c * W16 + q * 16);
+            cp16w(d + t * W16 + q * 16, Wk + (size_t) (tile0 + t) * (rb * 16) + (size_t) c * W16 + q * 16);
         }
     };
     auto issue_x = [&](int c) {
@@ -740,7 +756,7 @@ bool mmvq_iq3xxs_mma(const void* weights, const void* x_q8_1, float* y,
 bool mmvq_iq3s_mma(const void* weights, const void* x_q8_1, float* y,
                    int n_in, int n_out, int ncols, void* stream) {
     if (ncols > 8) return launch_s3<2, false, 2>(weights, nullptr, x_q8_1, y, nullptr, n_in, n_out, ncols, stream);
-    return launch_s3<2>(weights, nullptr, x_q8_1, y, nullptr, n_in, n_out, ncols, stream);
+    return launch_s3<1>(weights, nullptr, x_q8_1, y, nullptr, n_in, n_out, ncols, stream);
 }
 
 bool mmvq_iq4xs_mma_dual(const void* w0, const void* w1, const void* x_q8_1, float* y0, float* y1,
@@ -1067,10 +1083,16 @@ bool mmvq_q4k_mma(const void* weights, const void* x_q8_1, float* y,
                     ((reinterpret_cast<std::uintptr_t>(x_q8_1) & 15) == 0);
     if (sh) {
         const unsigned grid = (unsigned) ((n_out + 15) / 16);
-        basalt::kernels::launch_pdl(mmvq_q4k_sh_kernel<16>, dim3(grid), dim3(256), 0,
-                                    static_cast<cudaStream_t>(stream),
-                                    static_cast<const uint8_t*>(weights), static_cast<const uint8_t*>(x_q8_1), y,
-                                    n_in, n_out, ncols);
+        auto go = [&](auto tag) {
+            constexpr int NC = decltype(tag)::value;
+            basalt::kernels::launch_pdl(mmvq_q4k_sh_kernel<NC>, dim3(grid), dim3(256), 0,
+                                        static_cast<cudaStream_t>(stream),
+                                        static_cast<const uint8_t*>(weights), static_cast<const uint8_t*>(x_q8_1), y,
+                                        n_in, n_out, ncols);
+        };
+        if (ncols <= 4) go(std::integral_constant<int, 4>{});
+        else if (ncols <= 8) go(std::integral_constant<int, 8>{});
+        else go(std::integral_constant<int, 16>{});
     } else {
         const unsigned grid = (unsigned) ((n_out + 3) / 4);
         basalt::kernels::launch_pdl(mmvq_q4k_kernel<8>, dim3(grid), dim3(128), 0,

@@ -116,7 +116,7 @@ temp 0, median of 5 runs)*:
 
 | input | pp tok/s | tg tok/s |
 |---|---:|---:|
-| prose   | 3596.51 | 99.80 |
-| code  | 3589.90 | 510.10 |
-| structured  | 3591.99 | 234.06 |
-| **geomean all**   | **3592.80** | **228.40** |
+| prose   | 4220.26 | 104.39 |
+| code  | 4095.34 | 526.23 |
+| structured  | 4189.99 | 241.76 |
+| **geomean all** | **4168.19** | **236.81** |

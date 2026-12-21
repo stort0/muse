@@ -103,8 +103,12 @@ __device__ __forceinline__ void mbar_expect(unsigned long long* b, unsigned byte
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_u32(b)), "r"(bytes) : "memory");
 }
 __device__ __forceinline__ void tma_2d(void* dst, const WMap* map, int c0, int c1, unsigned long long* b) {
-    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
-                 ::"r"(smem_u32(dst)), "l"(map), "r"(c0), "r"(c1), "r"(smem_u32(b)) : "memory");
+    // The activation rows feed every output tile. Give the streamed weight codes lower L2 priority.
+    uint64_t policy;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
+                 "[%0], [%1, {%2, %3}], [%4], %5;"
+                 ::"r"(smem_u32(dst)), "l"(map), "r"(c0), "r"(c1), "r"(smem_u32(b)), "l"(policy) : "memory");
 }
 __device__ __forceinline__ void bulk_copy(void* dst, const void* src, unsigned bytes, unsigned long long* b) {
     asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
@@ -196,11 +200,22 @@ __global__ void __launch_bounds__((NM == 2 && TM ? Cfg<F, RS, NM, CH, ST>::kThre
         return mi;
     };
     auto chunks_of = [&](int item) { return min(a.cps, a.nchunks - ((item / groups) % ks) * a.cps); };
+    // The tensor copy thread can reuse the same matrix and row through a slice. In the cooperative
+    // copies, compute the addresses at the point of use to keep the per-thread register count down.
+    struct Slice {
+        int mat;
+        int64_t row;
+        int k0;
+    };
+    auto locate = [&](int item) {
+        const int unit = item / groups, tile = unit / ks, mi = matrix_of(tile);
+        return Slice{mi, (int64_t) (tile - a.tile0[mi]) * RS, (unit % ks) * a.cps};
+    };
+    Slice slice{};
     auto issue = [&](int item, int i, int stage) {
-        item /= groups;
-        const int tile = item / ks, mi = matrix_of(tile);
-        const int64_t row0 = (int64_t) (tile - a.tile0[mi]) * RS;
-        const int64_t kc = (int64_t) ((item % ks) * a.cps + i);   // chunk index along K
+        const Slice pos = TM ? slice : locate(item);
+        const int mi = pos.mat;
+        const int64_t row0 = pos.row, kc = pos.k0 + i;   // chunk index along K
         uint8_t* st = smem + stage * kStage;
         if constexpr (TM) {
             if (threadIdx.x == 0) {
@@ -249,6 +264,7 @@ __global__ void __launch_bounds__((NM == 2 && TM ? Cfg<F, RS, NM, CH, ST>::kThre
     };
     int iss_item = blockIdx.x, iss_c = 0, iss_q = 0;
     int iss_n = iss_item < items ? chunks_of(iss_item) : 0;
+    if (TM && iss_item < items) slice = locate(iss_item);
     auto issue_next = [&]() {
         if (iss_item < items) {
             issue(iss_item, iss_c, iss_q % ST);
@@ -256,7 +272,10 @@ __global__ void __launch_bounds__((NM == 2 && TM ? Cfg<F, RS, NM, CH, ST>::kThre
             if (++iss_c == iss_n) {
                 iss_c = 0;
                 iss_item += G;
-                if (iss_item < items) iss_n = chunks_of(iss_item);
+                if (iss_item < items) {
+                    iss_n = chunks_of(iss_item);
+                    if constexpr (TM) slice = locate(iss_item);
+                }
             }
         }
         if constexpr (!TM) cp_commit();
@@ -477,32 +496,36 @@ __global__ void __launch_bounds__((NM == 2 && TM ? Cfg<F, RS, NM, CH, ST>::kThre
         if (ks > 1) {
             float* const gpart = a.partial + (int64_t) grp * ks * kRows * a.part_rows;
             int32_t* const gtick = a.tickets + (int64_t) grp * a.tiles;
-            if constexpr (TM && NM == 1) {
-                if (T == 1) {
+            if constexpr (TM) {
+                if (NM == 1 && T == 1) {
                     if (ct0 == 0 && c == 0) {
                         float* const part = gpart + (int64_t) slice * kRows * a.part_rows + a.row_off[mi];
 #pragma unroll
                         for (int mt = 0; mt < MW; ++mt) {
                             const int64_t r0 = row0 + (rw * MW + mt) * 16 + g, r1 = r0 + 8;
-                            if (r0 < rows) part[r0] = acc[0][mt][0][0];
-                            if (r1 < rows) part[r1] = acc[0][mt][0][2];
+                            part[r0] = acc[0][mt][0][0];
+                            part[r1] = acc[0][mt][0][2];
                         }
                     }
                 } else {
-                    // Column-pair [slice][col_pair][row][2] layout: lanes g = 0..7 of the same c write/read 8
-                    // contiguous float2 pairs (64 B) for r0 and the adjacent 64 B for r1 (128 B cache line).
-                    float2* const part2 =
-                        reinterpret_cast<float2*>(gpart + (int64_t) slice * kRows * a.part_rows) + a.row_off[mi];
+                    // Column-pair [slice][col_pair][row_in_product][2] layout: lanes g = 0..7 of the same c write/read
+                    // 8 contiguous float2 pairs (64 B) for r0 and the adjacent 64 B for r1 (128 B cache line).
+                    float2* const slice2 = reinterpret_cast<float2*>(gpart + (int64_t) slice * kRows * a.part_rows);
 #pragma unroll
-                    for (int mt = 0; mt < MW; ++mt) {
-                        const int64_t r0 = row0 + (rw * MW + mt) * 16 + g, r1 = r0 + 8;
+                    for (int m = 0; m < kAccM; ++m) {
+                        const int mat = NM == 1 ? mi : (kUnified ? m : wm);
+                        float2* const part2 = slice2 + a.row_off[mat];
 #pragma unroll
-                        for (int t = 0; t < NT; ++t) {
-                            const int col0 = ct0 + t * 8 + 2 * c;
-                            if (col0 < T) {
-                                const int64_t cp = (int64_t) (col0 >> 1) * a.part_rows;
-                                if (r0 < rows) part2[cp + r0] = make_float2(acc[0][mt][t][0], acc[0][mt][t][1]);
-                                if (r1 < rows) part2[cp + r1] = make_float2(acc[0][mt][t][2], acc[0][mt][t][3]);
+                        for (int mt = 0; mt < MW; ++mt) {
+                            const int64_t r0 = row0 + (rw * MW + mt) * 16 + g, r1 = r0 + 8;
+#pragma unroll
+                            for (int t = 0; t < NT; ++t) {
+                                const int col0 = ct0 + t * 8 + 2 * c;
+                                if (col0 < T) {
+                                    const int64_t cp = (int64_t) (col0 >> 1) * a.part_rows;
+                                    part2[cp + r0] = make_float2(acc[m][mt][t][0], acc[m][mt][t][1]);
+                                    part2[cp + r1] = make_float2(acc[m][mt][t][2], acc[m][mt][t][3]);
+                                }
                             }
                         }
                     }
@@ -521,17 +544,18 @@ __global__ void __launch_bounds__((NM == 2 && TM ? Cfg<F, RS, NM, CH, ST>::kThre
                             for (int j = 0; j < 4; ++j) {
                                 const int col = ct0 + t * 8 + 2 * c + (j & 1);
                                 const int64_t r = row0 + (rw * MW + mt) * 16 + g + 8 * (j >> 1);
-                                if (col < T && r < rows) part[(int64_t) col * a.part_rows + r] = acc[m][mt][t][j];
+                                if (col < T && (TM || r < rows)) part[(int64_t) col * a.part_rows + r] = acc[m][mt][t][j];
                             }
                 }
             }
-            __threadfence();
+            // The first barrier hands the slice to the ticket writer. Device-scope release publishes it,
+            // and the last ticket acquires every preceding slice before the second barrier.
             __syncthreads();
-            if (threadIdx.x == 0) last = atomicAdd(gtick + tile, 1) == ks - 1;
+            if (threadIdx.x == 0)
+                last = __nv_atomic_fetch_add(gtick + tile, 1, __NV_ATOMIC_ACQ_REL, __NV_THREAD_SCOPE_DEVICE) == ks - 1;
             __syncthreads();
             final_block = last;
             if (final_block) {
-                __threadfence();
                 // slice by slice, every element's load of a slice issued together (each element still sums its
                 // slices in order from 0)
 #pragma unroll
@@ -542,40 +566,41 @@ __global__ void __launch_bounds__((NM == 2 && TM ? Cfg<F, RS, NM, CH, ST>::kThre
                         for (int t = 0; t < NT; ++t)
 #pragma unroll
                             for (int j = 0; j < 4; ++j) acc[m][mt][t][j] = 0.0f;
-                if constexpr (TM && NM == 1) {
-                    if (T == 1) {
+                if constexpr (TM) {
+                    if (NM == 1 && T == 1) {
                         if (ct0 == 0 && c == 0) {
                             for (int k = 0; k < ks; ++k) {
                                 const float* const bk = gpart + (int64_t) k * kRows * a.part_rows + a.row_off[mi];
 #pragma unroll
                                 for (int mt = 0; mt < MW; ++mt) {
                                     const int64_t r0 = row0 + (rw * MW + mt) * 16 + g, r1 = r0 + 8;
-                                    if (r0 < rows) acc[0][mt][0][0] += __ldcg(bk + r0);
-                                    if (r1 < rows) acc[0][mt][0][2] += __ldcg(bk + r1);
+                                    acc[0][mt][0][0] += __ldcg(bk + r0);
+                                    acc[0][mt][0][2] += __ldcg(bk + r1);
                                 }
                             }
                         }
                     } else {
-                        const float2* const base2 = reinterpret_cast<const float2*>(gpart) + a.row_off[mi];
+                        const float2* const base2 = reinterpret_cast<const float2*>(gpart);
                         for (int k = 0; k < ks; ++k) {
                             const float2* const bk2 = base2 + (int64_t) k * (kRows / 2) * a.part_rows;
 #pragma unroll
-                            for (int mt = 0; mt < MW; ++mt) {
-                                const int64_t r0 = row0 + (rw * MW + mt) * 16 + g, r1 = r0 + 8;
+                            for (int m = 0; m < kAccM; ++m) {
+                                const int mat = NM == 1 ? mi : (kUnified ? m : wm);
+                                const float2* const part2 = bk2 + a.row_off[mat];
 #pragma unroll
-                                for (int t = 0; t < NT; ++t) {
-                                    const int col0 = ct0 + t * 8 + 2 * c;
-                                    if (col0 < T) {
-                                        const int64_t cp = (int64_t) (col0 >> 1) * a.part_rows;
-                                        if (r0 < rows) {
-                                            const float2 v0 = __ldcg(bk2 + cp + r0);
-                                            acc[0][mt][t][0] += v0.x;
-                                            acc[0][mt][t][1] += v0.y;
-                                        }
-                                        if (r1 < rows) {
-                                            const float2 v1 = __ldcg(bk2 + cp + r1);
-                                            acc[0][mt][t][2] += v1.x;
-                                            acc[0][mt][t][3] += v1.y;
+                                for (int mt = 0; mt < MW; ++mt) {
+                                    const int64_t r0 = row0 + (rw * MW + mt) * 16 + g, r1 = r0 + 8;
+#pragma unroll
+                                    for (int t = 0; t < NT; ++t) {
+                                        const int col0 = ct0 + t * 8 + 2 * c;
+                                        if (col0 < T) {
+                                            const int64_t cp = (int64_t) (col0 >> 1) * a.part_rows;
+                                            const float2 v0 = __ldcg(part2 + cp + r0);
+                                            acc[m][mt][t][0] += v0.x;
+                                            acc[m][mt][t][1] += v0.y;
+                                            const float2 v1 = __ldcg(part2 + cp + r1);
+                                            acc[m][mt][t][2] += v1.x;
+                                            acc[m][mt][t][3] += v1.y;
                                         }
                                     }
                                 }
@@ -597,7 +622,7 @@ __global__ void __launch_bounds__((NM == 2 && TM ? Cfg<F, RS, NM, CH, ST>::kThre
                                     for (int j = 0; j < 4; ++j) {
                                         const int col = ct0 + t * 8 + 2 * c + (j & 1);
                                         const int64_t r = row0 + (rw * MW + mt) * 16 + g + 8 * (j >> 1);
-                                        if (col < T && r < rows)
+                                        if (col < T && (TM || r < rows))
                                             acc[m][mt][t][j] += __ldcg(bk + (int64_t) col * a.part_rows + r);
                                     }
                         }
@@ -618,7 +643,7 @@ __global__ void __launch_bounds__((NM == 2 && TM ? Cfg<F, RS, NM, CH, ST>::kThre
                         for (int j = 0; j < 4; ++j) {
                             const int col = ct0 + t * 8 + 2 * c + (j & 1);
                             const int rl = (rw * MW + mt) * 16 + g + 8 * (j >> 1);
-                            if (col >= T || row0 + rl >= rows) continue;
+                            if (col >= T) continue;
                             const float gv = acc[0][mt][t][j] * sg, uv = acc[1][mt][t][j] * su;
                             const float hv = gv / (1.0f + expf(-gv)) * uv;
                             const int64_t cg = c0 + col;
@@ -663,32 +688,45 @@ __global__ void __launch_bounds__((NM == 2 && TM ? Cfg<F, RS, NM, CH, ST>::kThre
             const float sc = a.scale[mat0] ? *a.scale[mat0] : 1.0f;
             float* y = a.y[mat0];
             const int64_t ld = a.ld_y[mat0];
+            // Choose the output operation once for a tensor-copy tile. The cooperative kernels use fewer
+            // registers in wide windows when the operation stays in the loop.
+            auto write = [&](int epi) {
 #pragma unroll
-            for (int mt = 0; mt < MW; ++mt)
+                for (int mt = 0; mt < MW; ++mt)
 #pragma unroll
-                for (int t = 0; t < NT; ++t)
+                    for (int t = 0; t < NT; ++t)
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const int col = ct0 + t * 8 + 2 * c + (j & 1);
-                        const int64_t r = row0 + (rw * MW + mt) * 16 + g + 8 * (j >> 1);
-                        if (col >= T || r >= rows) continue;
-                        const float v = acc[0][mt][t][j] * sc;
-                        const int64_t cg = c0 + col;
-                        if (a.epi == (int) Epilogue::AddBf16) {
-                            uint16_t* d16 = a.y16[mat0] + cg * ld + r;
-                            // the product rounded as Store leaves it (no fma into the add), then one add, one rounding
-                            *d16 = __bfloat16_as_ushort(__float2bfloat16_rn(
-                                __fadd_rn(__bfloat162float(__ushort_as_bfloat16(*d16)), __fmul_rn(acc[0][mt][t][j], sc))));
-                            continue;
+                        for (int j = 0; j < 4; ++j) {
+                            const int col = ct0 + t * 8 + 2 * c + (j & 1);
+                            const int64_t r = row0 + (rw * MW + mt) * 16 + g + 8 * (j >> 1);
+                            if (col >= T || (!TM && r >= rows)) continue;
+                            const float v = acc[0][mt][t][j] * sc;
+                            const int64_t cg = c0 + col;
+                            if (epi == (int) Epilogue::AddBf16) {
+                                uint16_t* d16 = a.y16[mat0] + cg * ld + r;
+                                // the product rounded as Store leaves it (no fma into the add), then one add, one rounding
+                                *d16 = __bfloat16_as_ushort(__float2bfloat16_rn(
+                                    __fadd_rn(__bfloat162float(__ushort_as_bfloat16(*d16)), __fmul_rn(acc[0][mt][t][j], sc))));
+                                continue;
+                            }
+                            float* dst = y + cg * ld + r;
+                            // Add, pinned as the compiler contracted it: one tile of columns rounds the product, then
+                            // adds; wider tiles fuse the two (a row's bits differ between the widths)
+                            if (epi == (int) Epilogue::Add)
+                                *dst = NT == 1 ? __fadd_rn(*dst, __fmul_rn(acc[0][mt][t][j], sc))
+                                               : __fmaf_rn(acc[0][mt][t][j], sc, *dst);
+                            else *dst = v;
                         }
-                        float* dst = y + cg * ld + r;
-                        // Add, pinned as the compiler contracted it: one tile of columns rounds the product, then
-                        // adds; wider tiles fuse the two (a row's bits differ between the widths)
-                        if (a.epi == (int) Epilogue::Add)
-                            *dst = NT == 1 ? __fadd_rn(*dst, __fmul_rn(acc[0][mt][t][j], sc))
-                                           : __fmaf_rn(acc[0][mt][t][j], sc, *dst);
-                        else *dst = v;
-                    }
+            };
+            if constexpr (!TM) {
+                write(a.epi);
+            } else if (a.epi == (int) Epilogue::AddBf16) {
+                write((int) Epilogue::AddBf16);
+            } else if (a.epi == (int) Epilogue::Add) {
+                write((int) Epilogue::Add);
+            } else {
+                write((int) Epilogue::Store);
+            }
         }
     }
     cp_wait<0>();

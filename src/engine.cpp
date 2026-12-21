@@ -163,8 +163,8 @@ void Engine::mmq_run(const Linear& l, const void* xq, float* dst, int rows) {
     p.expert_bytes = mmq::matrix_bytes(l.type, l.rows, l.cols);
     p.n = 1;
     p.xq = xq;
-    p.bounds = m.S.bounds_dev;
-    p.ids = m.S.iota_dev;
+    p.bounds = nullptr;
+    p.ids = nullptr;
     p.total_rows = rows;
     p.max_rows = rows;
     p.opt_rows = 0;
@@ -183,7 +183,7 @@ bool Engine::stage_tokens_positions(const int32_t* tokens, int rows, int64_t pos
 }
 
 bool Engine::forward_prompt_chunk(const int32_t* tokens, int rows, int64_t pos0, std::string& err,
-                                  const std::vector<ImageEmbedding>* images, bool last_chunk) {
+                                  const std::vector<ImageEmbedding>* images, bool last_chunk, bool taps) {
     const Config& g = m.cfg;
     Scratch& S = m.S;
     const int E = g.n_embd, F = g.n_ff;
@@ -258,12 +258,22 @@ bool Engine::forward_prompt_chunk(const int32_t* tokens, int rows, int64_t pos0,
         fp4d::quantize(S.att, ar, qd, qd, S.a4, S.gs, stream);
         fp4d::product(L.o.w, L.o.scale, E, qd, S.a4, S.gs, ar, S.tmp, E, false, stream);
         float* xrow = tail_row ? S.x + (size_t) (rows - 1) * E : S.x;
-        mm::add_norm(xrow, S.tmp, L.post_attn, g.post_eps, ar, E, stream);
+        const bool ggml_gate = L.gate.kind == LinKind::Ggml;
+        const bool same_type = ggml_gate && L.gate.type == L.up.type;
+        bool fused_q = false;
+        if (ggml_gate)
+            fused_q = fused_post_attn_norm_mmq(xrow, S.tmp, same_type ? nullptr : S.tmp,
+                                               L.post_attn, g.post_eps, L.ffn_norm, g.eps,
+                                               ar, E, S.xq, L.gate.type, stream);
+        if (!fused_q && !fused_post_attn_norm(xrow, S.tmp, L.post_attn, g.post_eps, L.ffn_norm, g.eps,
+                                              ar, E, stream)) {
+            mm::add_norm(xrow, S.tmp, L.post_attn, g.post_eps, ar, E, stream);
+            basalt::kernels::rms_norm_rows(xrow, L.ffn_norm, S.tmp, ar, E, g.eps, stream);
+        }
 
         // MLP: IQ3_S / IQ3_XXS / Q4_K through MMQ, fused SwiGLU + q8_1 requant
-        basalt::kernels::rms_norm_rows(xrow, L.ffn_norm, S.tmp, ar, E, g.eps, stream);
-        if (L.gate.kind == LinKind::Ggml) {
-            mmq::quantize(S.tmp, nullptr, S.xq, L.gate.type, E, E, ar, stream);
+        if (ggml_gate) {
+            if (!fused_q) mmq::quantize(S.tmp, nullptr, S.xq, L.gate.type, E, E, ar, stream);
             mmq_run(L.gate, S.xq, S.gate, ar);
             if (L.up.type != L.gate.type) mmq::quantize(S.tmp, nullptr, S.xq, L.up.type, E, E, ar, stream);
             mmq_run(L.up, S.xq, S.up, ar);
@@ -291,21 +301,18 @@ bool Engine::forward_prompt_chunk(const int32_t* tokens, int rows, int64_t pos0,
         }
         mm::add_norm(xrow, S.tmp, L.post_ffw, g.post_eps, ar, E, stream);
         // drafter context taps
-        if (m.has_drafter) {
+        if (m.has_drafter && taps) {
+            bool has_tap = false;
+            for (int tap : g.d_taps) if (tap == l) { has_tap = true; break; }
+            if (has_tap) fp4d::quantize(S.x, rows, E, E, S.a4, S.gs, stream);
             for (size_t j = 0; j < g.d_taps.size(); ++j) {
                 if (g.d_taps[j] != l) continue;
                 if (tail_row) {
                     // (not used by the current tap layers; keep full rows if it happens)
                     return false;
                 }
-                wg::pack(S.x, E, E, rows, S.act, stream);
-                wg::Call c;
-                c.fmt = wg::Format::Nvfp4;
-                c.K = E;
-                c.n = 1;
-                c.m[0] = {m.draftw.fc[j].w, m.draftw.fc[j].rows, m.draftw.fc[j].scale, j == 0 ? S.dacc : S.tmp, E};
-                wg::gemm(c, S.act, rows, S.ws, stream);
-                if (j > 0) basalt::kernels::add_scaled(S.dacc, S.tmp, nullptr, (int64_t) rows * E, stream);
+                const Linear& fc = m.draftw.fc[j];
+                fp4d::product(fc.w, fc.scale, fc.rows, E, S.a4, S.gs, rows, S.dacc, fc.rows, j > 0, stream);
             }
         }
     }
@@ -523,9 +530,16 @@ bool Engine::prefill(const int32_t* tokens, int64_t n, std::string& err, const s
     int last_rows = 0;
     while (off < n) {
         const int rows = (int) std::min<int64_t>(m.prompt_chunk, n - off);
-        if (!forward_prompt_chunk(tokens + off, rows, off, err, images, off + rows >= n)) return false;
+        // A prompt chunk that ends a drafter ring's cells or more before the end cannot be reached by any future
+        // draft block; its taps and drafter K/V are never read. Target attention still writes its KV cache.
+        const bool taps = !m.has_drafter || off + rows + m.draft_ring_cap > n;
+        if (!forward_prompt_chunk(tokens + off, rows, off, err, images, off + rows >= n, taps)) return false;
         if (m.has_drafter) {
-            if (!drafter_commit(m.S.dacc, rows, off, err)) return false;
+            if (taps) {
+                if (!drafter_commit(m.S.dacc, rows, off, err)) return false;
+            } else {
+                draft_from = draft_end = off + rows;
+            }
         }
         last_rows = rows;
         off += rows;
@@ -543,7 +557,9 @@ bool Engine::drafter_commit(const float* dacc, int n, int64_t pos, std::string& 
     const int E = m.cfg.n_embd;
     const int kd = D.n_kv * D.hd;
 
-    wg::norm_pack(dacc, D.hidden_norm, D.eps, E, n, S.act, nullptr, stream);
+    const bool fp4_commit = n >= 64 && D.layers[0].k.rows % 128 == 0 && E % 256 == 0;
+    if (fp4_commit) fp4d::rms_norm_quantize(dacc, D.hidden_norm, D.eps, n, E, S.a4, S.gs, nullptr, stream);
+    else wg::norm_pack(dacc, D.hidden_norm, D.eps, E, n, S.act, nullptr, stream);
     std::vector<int32_t> p3((size_t) n * 3);
     for (int t = 0; t < n; ++t) p3[(size_t) t * 3] = p3[(size_t) t * 3 + 1] = p3[(size_t) t * 3 + 2] = (int32_t) (pos + t);
     cudaMemcpyAsync(S.dcpos, p3.data(), p3.size() * 4, cudaMemcpyHostToDevice, stream);
@@ -552,13 +568,18 @@ bool Engine::drafter_commit(const float* dacc, int n, int64_t pos, std::string& 
     const basalt::kernels::RopeSpec rope = draft_rope();
     for (int l = 0; l < D.n_layers; ++l) {
         const DraftLayer& L = D.layers[(size_t) l];
-        wg::Call c;
-        c.fmt = wg::Format::Nvfp4;
-        c.K = E;
-        c.n = 2;
-        c.m[0] = {L.k.w, L.k.rows, L.k.scale, S.dck, kd};
-        c.m[1] = {L.v.w, L.v.rows, L.v.scale, S.dcv, kd};
-        wg::gemm(c, S.act, n, S.ws, stream);
+        if (fp4_commit) {
+            fp4d::product(L.k.w, L.k.scale, L.k.rows, E, S.a4, S.gs, n, S.dck, kd, false, stream);
+            fp4d::product(L.v.w, L.v.scale, L.v.rows, E, S.a4, S.gs, n, S.dcv, kd, false, stream);
+        } else {
+            wg::Call c;
+            c.fmt = wg::Format::Nvfp4;
+            c.K = E;
+            c.n = 2;
+            c.m[0] = {L.k.w, L.k.rows, L.k.scale, S.dck, kd};
+            c.m[1] = {L.v.w, L.v.rows, L.v.scale, S.dcv, kd};
+            wg::gemm(c, S.act, n, S.ws, stream);
+        }
         basalt::kernels::attn_qk_prepare(nullptr, S.dck, S.dcv, nullptr, L.k_norm, D.eps, rope, S.dcpos, n, 0, D.n_kv,
                                          nullptr, m.draft_ring_k[(size_t) l], m.draft_ring_v[(size_t) l], pos, stream,
                                          D.hd, false, m.draft_ring_cap, nullptr);
