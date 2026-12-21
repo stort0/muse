@@ -33,7 +33,7 @@ struct Options {
     int64_t ctx = 8192;
     int pp_tokens = 512;
     int tg_tokens = 128;
-    int spec = 7;
+    int spec = 15;
     int runs = 5;
     int warmup = 1;
     int prompt_chunk = 1024;
@@ -46,7 +46,7 @@ void usage(const char* a0) {
         "  --ctx N            context length (default 8192)\n"
         "  --pp N             prompt tokens for prefill benchmark (default 512)\n"
         "  --tg N             tokens generated for decode benchmark (default 128)\n"
-        "  --spec N           speculative draft tokens, 0 disables (default 6)\n"
+        "  --spec N           speculative draft tokens, 0 disables (default 15)\n"
         "  --runs N           measured repetitions (default 5)\n"
         "  --warmup N         warmup repetitions (default 1)\n"
         "  --prompt-chunk N   prompt chunk size (default 1024)\n"

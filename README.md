@@ -28,22 +28,22 @@ cmake --build build -j
 ./build/muse model.muse
 
 # one-shot raw completion
-./build/muse model.muse --ctx 8192 --spec 6 \
+./build/muse model.muse --ctx 8192 --spec 15 \
   --prompt "The capital of France is" --max-tokens 64
 
 # OpenAI-compatible server (default 127.0.0.1:8080, served model id muse-glimmer-1.5-30b)
 ./build/muse model.muse --serve --host 127.0.0.1 --port 8080
 
 # plain vs speculative (outputs must be identical in greedy mode)
-./build/muse model.muse --ctx 8192 --spec 0  --prompt "..." --print-ids
-./build/muse model.muse --ctx 8192 --spec 6  --prompt "..." --print-ids
-./build/muse model.muse --ctx 8192 --spec 15 --prompt "..." --print-ids
+./build/muse model.muse --ctx 8192 --spec 0  --prompt "..." --print-ids --no-stop-eos
+./build/muse model.muse --ctx 8192 --spec 7  --prompt "..." --print-ids --no-stop-eos
+./build/muse model.muse --ctx 8192 --spec 15 --prompt "..." --print-ids --no-stop-eos
 
 # validation log-likelihood
 ./build/muse model.muse --spec 0 --score-file /tmp/opencode/val_all.txt
 
 # image prompt
-./build/muse model.muse --ctx 8192 --spec 6 \
+./build/muse model.muse --ctx 8192 --spec 15 \
   --prompt '<|start|>user<|message|><|patch|>What shapes and colors are in this image?<|eot|><|start|>assistant' \
   --image /path/to/image.png --max-tokens 64
 ```
@@ -51,7 +51,7 @@ cmake --build build -j
 ### bench
 
 ```bash
-./build/muse-bench model.muse --ctx 8192 --pp 512 --tg 128 --spec 7 \
+./build/muse-bench model.muse --ctx 8192 --pp 512 --tg 128 --spec 15 \
   --prompt-chunk 1024 --runs 5 --warmup 1 --label my-change --csv perf.csv
 # optional:
 #   --inputs prose,code,structured
@@ -104,19 +104,19 @@ Without `--nvfp4`, the BF16 model is used for everything, but the resulting mode
 | configuration | weights | KV | draft rings | scratch |  free VRAM |
 |---    |---:|---:|---:|---:|---:|
 | ctx 8192, spec 0 | 11794.5 MiB | 146.2 MiB | 0 | 434.4 MiB | 3145.6 MiB |
-| ctx 8192, spec 6 | 13577.4 MiB | 146.2 MiB | 41.2 MiB | 507.5 MiB | 1247.6 MiB |
-| ctx 131072, spec 6 | 13577.4 MiB | 585.0 MiB | 41.2 MiB | 507.5 MiB | 809.6 MiB |
+| ctx 8192, spec 15 | 13577.4 MiB | 146.2 MiB | 41.2 MiB | 507.5 MiB | 1247.6 MiB |
+| ctx 131072, spec 15 | 13577.4 MiB | 585.0 MiB | 41.2 MiB | 507.5 MiB | 809.6 MiB |
 | ctx 262144, spec 0 | 11794.5 MiB | 1053.0 MiB | 0 | 434.4 MiB | 2239.6 MiB |
-| ctx 262144, spec 6 | 13577.4 MiB | 1053.0 MiB | 41.2 MiB | 507.5 MiB | 341.6 MiB |
+| ctx 262144, spec 15 | 13577.4 MiB | 1053.0 MiB | 41.2 MiB | 507.5 MiB | 341.6 MiB |
 
 “Free VRAM” is measured **after** the startup warmup (all runtime caches/modules loaded).
 
-Deterministic `muse-bench` results *(ctx 8192, pp 2048, tg 128, spec 7, prompt chunk 1024,
+Deterministic `muse-bench` results *(ctx 8192, pp 512, tg 128, spec 15, prompt chunk 1024,
 temp 0, median of 5 runs)*:
 
 | input | pp tok/s | tg tok/s |
 |---|---:|---:|
-| prose   | 3437.79 | 89.98 |
-| code  | 3406.45 | 318.91 |
-| structured  | 3407.75 | 202.50 |
-| **geomean all**   | **3417.30** | **179.78** |
+| prose   | 3596.51 | 99.80 |
+| code  | 3589.90 | 510.10 |
+| structured  | 3591.99 | 234.06 |
+| **geomean all**   | **3592.80** | **228.40** |

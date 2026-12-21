@@ -5,6 +5,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "mmvq_iq_mma.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -179,6 +180,15 @@ void Model::print_memory(const char* what) const {
                      (double) free_b / 1048576.0, (double) total_b / 1048576.0);
 }
 
+static bool is_tiled_ggml(const TensorDesc& d) {
+    return d.kind == TensorKind::Ggml && (d.type_id == 18 || d.type_id == 21 || d.type_id == 23) &&
+           d.rows % 16 == 0 && d.cols % 512 == 0;
+}
+
+static int ggml_mlp_block_bytes(int type_id) {
+    return type_id == 23 ? 136 : type_id == 21 ? 110 : 98;  // IQ4_XS, IQ3_S, IQ3_XXS
+}
+
 static Linear make_linear(const TensorDesc& d, const TensorData& td, bool allow_ggml) {
     Linear l;
     l.rows = d.rows;
@@ -192,6 +202,7 @@ static Linear make_linear(const TensorDesc& d, const TensorData& td, bool allow_
         l.kind = LinKind::Ggml;
         l.scale = nullptr;
         l.type = d.type_id;
+        l.tiled = is_tiled_ggml(d);
     } else {
         throw std::runtime_error("unexpected tensor kind for " + d.key);
     }
@@ -328,6 +339,42 @@ bool Model::load(const std::string& manifest_path, int64_t ctx, bool load_drafte
     if (!norms_host.empty()) cudaMemcpy(norms_dev, norms_host.data(), norms_host.size() * 4, cudaMemcpyHostToDevice);
     if (!copy_jobs_to_device(copy_jobs, stage_cap, err)) { close_all(); return false; }
     close_all();
+
+    // Repack the IQ4_XS / IQ3_S / IQ3_XXS MLP matrices into the tiled decode layout.  A tensor's
+    // largest such weight matrix is ~75 MiB, so one scratch buffer suffices before the KV cache
+    // and scratch allocations claim the remaining VRAM.
+    {
+        size_t max_bytes = 0, repacked = 0;
+        for (const TensorDesc& d : man.tensors) {
+            if (!skip_tensor(d) && d.key != "embed.weight" && is_tiled_ggml(d) && td.count(d.key))
+                max_bytes = std::max(max_bytes, (size_t) d.bytes);
+        }
+        if (max_bytes) {
+            uint8_t* tmp = nullptr;
+            cudaError_t e = cudaMalloc((void**) &tmp, max_bytes);
+            if (e != cudaSuccess) {
+                err = std::string("repack scratch: ") + cudaGetErrorString(e);
+                return false;
+            }
+            for (const TensorDesc& d : man.tensors) {
+                if (skip_tensor(d) || d.key == "embed.weight" || !is_tiled_ggml(d)) continue;
+                auto it = td.find(d.key);
+                if (it == td.end() || !it->second.ptr) continue;
+                uint8_t* p = const_cast<uint8_t*>(it->second.ptr);
+                const int nb = (int) (d.cols / 256), blk = ggml_mlp_block_bytes(d.type_id);
+                const int nblocks = (int) (d.bytes / (size_t) blk);
+                if (!repack_iq_tiled(p, tmp, nblocks, nb, blk)) {
+                    cudaError_t ce = cudaGetLastError();
+                    cudaFree(tmp);
+                    err = std::string("repack tiled: ") + cudaGetErrorString(ce);
+                    return false;
+                }
+                repacked += (size_t) d.bytes;
+            }
+            cudaFree(tmp);
+            (void) repacked;
+        }
+    }
 
     auto lin = [&](const std::string& key, bool allow_ggml = false) {
         const TensorDesc& d = man.at(key);

@@ -28,6 +28,7 @@ struct Linear {
     const float* scale = nullptr;
     int64_t rows = 0, cols = 0;
     int type = -1;   // ggml type for Ggml
+    bool tiled = false;  // Ggml weights repacked as 16-row x 512-value tiles
 };
 
 struct Layer {

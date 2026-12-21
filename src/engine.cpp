@@ -170,6 +170,7 @@ void Engine::mmq_run(const Linear& l, const void* xq, float* dst, int rows) {
     p.opt_rows = 0;
     p.dst = dst;
     p.ld_dst = l.rows;
+    p.tiled = l.tiled;
     static_cast<mmq::Context*>(m.mmq_ctx)->run(p, stream);
 }
 
@@ -182,7 +183,7 @@ bool Engine::stage_tokens_positions(const int32_t* tokens, int rows, int64_t pos
 }
 
 bool Engine::forward_prompt_chunk(const int32_t* tokens, int rows, int64_t pos0, std::string& err,
-                                  const std::vector<ImageEmbedding>* images) {
+                                  const std::vector<ImageEmbedding>* images, bool last_chunk) {
     const Config& g = m.cfg;
     Scratch& S = m.S;
     const int E = g.n_embd, F = g.n_ff;
@@ -235,34 +236,43 @@ bool Engine::forward_prompt_chunk(const int32_t* tokens, int rows, int64_t pos0,
         p.warm_keys = 0;
         mm::attn_prep(p, rows, stream);
 
+        const bool last_layer = (l + 1 == g.n_layers);
+        // A non-final prompt chunk only feeds the KV cache of its last layer; its
+        // residual is never read.  A final chunk only needs the final row's
+        // residual from the last layer for the LM head.
+        if (last_layer && !last_chunk) break;
+        const bool tail_row = last_layer && rows > 1;
+
         mm::AttnPrompt a;
-        a.q = S.qp;
-        a.pos0 = pos0;
-        a.gate = S.qg + qd;
+        a.q = tail_row ? S.qp + (size_t) (rows - 1) * qd : S.qp;
+        a.pos0 = tail_row ? pos0 + rows - 1 : pos0;
+        a.gate = tail_row ? S.qg + (size_t) (rows - 1) * QG + qd : S.qg + qd;
         a.ld_gate = QG;
         a.sh = L.sh;
         a.kv_type = L.kv_type;
         a.kv = seg_of(l);
         a.out = S.att;
-        mm::attn_prompt(a, rows, stream);
+        const int ar = tail_row ? 1 : rows;
+        mm::attn_prompt(a, ar, stream);
 
-        fp4d::quantize(S.att, rows, qd, qd, S.a4, S.gs, stream);
-        fp4d::product(L.o.w, L.o.scale, E, qd, S.a4, S.gs, rows, S.tmp, E, false, stream);
-        mm::add_norm(S.x, S.tmp, L.post_attn, g.post_eps, rows, E, stream);
+        fp4d::quantize(S.att, ar, qd, qd, S.a4, S.gs, stream);
+        fp4d::product(L.o.w, L.o.scale, E, qd, S.a4, S.gs, ar, S.tmp, E, false, stream);
+        float* xrow = tail_row ? S.x + (size_t) (rows - 1) * E : S.x;
+        mm::add_norm(xrow, S.tmp, L.post_attn, g.post_eps, ar, E, stream);
 
         // MLP: IQ3_S / IQ3_XXS / Q4_K through MMQ, fused SwiGLU + q8_1 requant
-        basalt::kernels::rms_norm_rows(S.x, L.ffn_norm, S.tmp, rows, E, g.eps, stream);
+        basalt::kernels::rms_norm_rows(xrow, L.ffn_norm, S.tmp, ar, E, g.eps, stream);
         if (L.gate.kind == LinKind::Ggml) {
-            mmq::quantize(S.tmp, nullptr, S.xq, L.gate.type, E, E, rows, stream);
-                mmq_run(L.gate, S.xq, S.gate, rows);
-            if (L.up.type != L.gate.type) mmq::quantize(S.tmp, nullptr, S.xq, L.up.type, E, E, rows, stream);
-            mmq_run(L.up, S.xq, S.up, rows);
+            mmq::quantize(S.tmp, nullptr, S.xq, L.gate.type, E, E, ar, stream);
+            mmq_run(L.gate, S.xq, S.gate, ar);
+            if (L.up.type != L.gate.type) mmq::quantize(S.tmp, nullptr, S.xq, L.up.type, E, E, ar, stream);
+            mmq_run(L.up, S.xq, S.up, ar);
             // unclamped SwiGLU + quantization for the down matrix
-            mmq::swiglu_clamped_quantize(S.gate, S.up, S.xq, L.down.type, rows, F, 0.0f, stream, nullptr, true);
-            mmq_run(L.down, S.xq, S.tmp, rows);
+            mmq::swiglu_clamped_quantize(S.gate, S.up, S.xq, L.down.type, ar, F, 0.0f, stream, nullptr, true);
+            mmq_run(L.down, S.xq, S.tmp, ar);
         } else {
             // NVFP4 MLP fallback (W4A16 through wgemm): useful for validation against basalt
-            basalt::kernels::wgemm::pack(S.tmp, E, E, rows, S.act, stream);
+            basalt::kernels::wgemm::pack(S.tmp, E, E, ar, S.act, stream);
             wg::Call c;
             c.fmt = wg::Format::Nvfp4;
             c.K = E;
@@ -271,19 +281,23 @@ bool Engine::forward_prompt_chunk(const int32_t* tokens, int rows, int64_t pos0,
             c.m[0] = {L.gate.w, L.gate.rows, L.gate.scale, S.gate, L.gate.rows};
             c.m[1] = {L.up.w, L.up.rows, L.up.scale, nullptr, L.up.rows};
             c.act_out = S.up;   // bf16 rows
-            wg::gemm(c, S.act, rows, S.ws, stream);
+            wg::gemm(c, S.act, ar, S.ws, stream);
             wg::Call d;
             d.fmt = wg::Format::Nvfp4;
             d.K = F;
             d.n = 1;
             d.m[0] = {L.down.w, L.down.rows, L.down.scale, S.tmp, L.down.rows};
-            wg::gemm(d, S.up, rows, S.ws, stream);
+            wg::gemm(d, S.up, ar, S.ws, stream);
         }
-        mm::add_norm(S.x, S.tmp, L.post_ffw, g.post_eps, rows, E, stream);
+        mm::add_norm(xrow, S.tmp, L.post_ffw, g.post_eps, ar, E, stream);
         // drafter context taps
         if (m.has_drafter) {
             for (size_t j = 0; j < g.d_taps.size(); ++j) {
                 if (g.d_taps[j] != l) continue;
+                if (tail_row) {
+                    // (not used by the current tap layers; keep full rows if it happens)
+                    return false;
+                }
                 wg::pack(S.x, E, E, rows, S.act, stream);
                 wg::Call c;
                 c.fmt = wg::Format::Nvfp4;
@@ -355,7 +369,8 @@ bool Engine::forward_decode(const int32_t* tokens, int rows, int64_t pos0, std::
         kvs.at.n = 0;
         kvs.c[0] = seg_of(l);
         a.kv = kvs;
-        a.max_keys = L.sh.window > 0 ? L.sh.window : full_keys;
+        const int64_t last_pos1 = pos0 + rows;
+        a.max_keys = L.sh.window > 0 ? std::min<int64_t>(L.sh.window, last_pos1) : last_pos1;
         a.scratch = S.attn_scratch;
         a.act = S.act;
         a.tree = nullptr;
@@ -375,50 +390,60 @@ bool Engine::forward_decode(const int32_t* tokens, int rows, int64_t pos0, std::
                 basalt::kernels::rms_norm_rows(S.x, L.ffn_norm, S.tmp, rows, E, g.eps, stream);
             }
             basalt::kernels::quantize_q8_1_rows(S.tmp, rows, E, S.xq_dec_e, stream);
+            auto mmvq_one = [&](const Linear& L, const void* xq, float* dst, int nc) -> bool {
+                if (!L.tiled || nc < 1) return false;
+                if (L.type == 23) return mmvq_iq4xs_mma(L.w, xq, dst, (int) L.cols, (int) L.rows, nc, stream);
+                if (L.type == 21) return mmvq_iq3s_mma(L.w, xq, dst, (int) L.cols, (int) L.rows, nc, stream);
+                if (L.type == 18) return mmvq_iq3xxs_mma(L.w, xq, dst, (int) L.cols, (int) L.rows, nc, stream);
+                return false;
+            };
+            auto mmvq_two = [&](int type, const void* w0, const void* w1, const void* xq, float* d0, float* d1,
+                                int cols, int nout, int nc) -> bool {
+                if (type == 23) return mmvq_iq4xs_mma_dual(w0, w1, xq, d0, d1, cols, nout, nc, stream);
+                if (type == 21) return mmvq_iq3s_mma_dual(w0, w1, xq, d0, d1, cols, nout, nc, stream);
+                if (type == 18) return mmvq_iq3xxs_mma_dual(w0, w1, xq, d0, d1, cols, nout, nc, stream);
+                return false;
+            };
             auto mlp_mmvq = [&](const Linear& L, const void* xq, float* dst) {
-                if (rows > 1) {
+                if (L.tiled) {
                     const size_t xrow = (size_t) (L.cols / 32) * 36;
-                    if (L.type == 23) {
-                        for (int c0 = 0; c0 < rows; c0 += 8) {
-                            const int nc = std::min(8, rows - c0);
-                            if (nc >= 2 && mmvq_iq4xs_mma(L.w, (const uint8_t*) xq + (size_t) c0 * xrow,
-                                                           dst + (size_t) c0 * L.rows, (int) L.cols,
-                                                           (int) L.rows, nc, stream))
-                                continue;
-                            basalt::kernels::iq_mmvq(L.type, L.w, (const uint8_t*) xq + (size_t) c0 * xrow, dst + (size_t) c0 * L.rows,
-                                                     (int) L.cols, (int) L.rows, nc, stream);
-                        }
-                        return;
+                    if (rows > 8 && mmvq_one(L, xq, dst, rows)) return;
+                    for (int c0 = 0; c0 < rows; c0 += 8) {
+                        const int nc = std::min(8, rows - c0);
+                        mmvq_one(L, (const uint8_t*) xq + (size_t) c0 * xrow, dst + (size_t) c0 * L.rows, nc);
                     }
-                    if (L.type == 21) {
-                        for (int c0 = 0; c0 < rows; c0 += 8) {
-                            const int nc = std::min(8, rows - c0);
-                            if (nc >= 2 && mmvq_iq3s_mma(L.w, (const uint8_t*) xq + (size_t) c0 * xrow,
-                                                          dst + (size_t) c0 * L.rows, (int) L.cols,
-                                                          (int) L.rows, nc, stream))
-                                continue;
-                            basalt::kernels::iq_mmvq(L.type, L.w, (const uint8_t*) xq + (size_t) c0 * xrow, dst + (size_t) c0 * L.rows,
-                                                     (int) L.cols, (int) L.rows, nc, stream);
-                        }
-                        return;
-                    }
-                    if (L.type == 18) {
-                        for (int c0 = 0; c0 < rows; c0 += 8) {
-                            const int nc = std::min(8, rows - c0);
-                            if (nc >= 2 && mmvq_iq3xxs_mma(L.w, (const uint8_t*) xq + (size_t) c0 * xrow,
-                                                            dst + (size_t) c0 * L.rows, (int) L.cols,
-                                                            (int) L.rows, nc, stream))
-                                continue;
-                            basalt::kernels::iq_mmvq(L.type, L.w, (const uint8_t*) xq + (size_t) c0 * xrow, dst + (size_t) c0 * L.rows,
-                                                     (int) L.cols, (int) L.rows, nc, stream);
-                        }
-                        return;
-                    }
+                    return;
                 }
+                if (L.type == 12 && mmvq_q4k_mma(L.w, xq, dst, (int) L.cols, (int) L.rows, rows, stream)) return;
                 basalt::kernels::iq_mmvq(L.type, L.w, xq, dst, (int) L.cols, (int) L.rows, rows, stream);
             };
-            mlp_mmvq(L.gate, S.xq_dec_e, S.gate);
-            mlp_mmvq(L.up, S.xq_dec_e, S.up);
+            bool paired = false;
+            const bool can_dual = rows > 1 && L.gate.tiled && L.up.tiled && L.gate.type == L.up.type &&
+                                  L.gate.rows == L.up.rows &&
+                                  (L.gate.type == 23 || L.gate.type == 21 || L.gate.type == 18);
+            if (can_dual && rows > 8) {
+                paired = mmvq_two(L.gate.type, L.gate.w, L.up.w, S.xq_dec_e, S.gate, S.up,
+                                  (int) L.gate.cols, (int) L.gate.rows, rows);
+            }
+            if (can_dual && !paired) {
+                paired = true;
+                const size_t xrow = (size_t) (L.gate.cols / 32) * 36;
+                for (int c0 = 0; c0 < rows; c0 += 8) {
+                    const int nc = std::min(8, rows - c0);
+                    const void* x = (const uint8_t*) S.xq_dec_e + (size_t) c0 * xrow;
+                    float* dg = S.gate + (size_t) c0 * L.gate.rows;
+                    float* du = S.up + (size_t) c0 * L.up.rows;
+                    if (nc >= 2 && mmvq_two(L.gate.type, L.gate.w, L.up.w, x, dg, du, (int) L.gate.cols,
+                                            (int) L.gate.rows, nc))
+                        continue;
+                    mmvq_one(L.gate, x, dg, nc);
+                    mmvq_one(L.up, x, du, nc);
+                }
+            }
+            if (!paired) {
+                mlp_mmvq(L.gate, S.xq_dec_e, S.gate);
+                mlp_mmvq(L.up, S.xq_dec_e, S.up);
+            }
             basalt::kernels::native_swiglu_quantize_q8_1(S.gate, S.up, S.xq_dec_h, F, rows, stream);
             mlp_mmvq(L.down, S.xq_dec_h, S.tmp);
         } else {
@@ -498,7 +523,7 @@ bool Engine::prefill(const int32_t* tokens, int64_t n, std::string& err, const s
     int last_rows = 0;
     while (off < n) {
         const int rows = (int) std::min<int64_t>(m.prompt_chunk, n - off);
-        if (!forward_prompt_chunk(tokens + off, rows, off, err, images)) return false;
+        if (!forward_prompt_chunk(tokens + off, rows, off, err, images, off + rows >= n)) return false;
         if (m.has_drafter) {
             if (!drafter_commit(m.S.dacc, rows, off, err)) return false;
         }
@@ -607,6 +632,18 @@ struct DraftOps {
         c.m[1] = {L.up.w, L.up.rows, L.up.scale, nullptr, L.up.rows};
         wg::gemm(c, a, R, ws, stream);
     }
+    void swiglu_bf16(int l, const void* a, void* out16, int R) {
+        const DraftLayer& L = w.layers[(size_t) l];
+        wg::Call c;
+        c.fmt = wg::Format::Nvfp4;
+        c.K = m.cfg.n_embd;
+        c.n = 2;
+        c.epi = wg::Epilogue::SwiGLU;
+        c.m[0] = {L.gate.w, L.gate.rows, L.gate.scale, nullptr, L.gate.rows};
+        c.m[1] = {L.up.w, L.up.rows, L.up.scale, nullptr, L.up.rows};
+        c.act_out = out16;
+        wg::gemm(c, a, R, ws, stream);
+    }
     void kv(int l, const void* a, float* k, float* v, int n) {
         const DraftLayer& L = w.layers[(size_t) l];
         wg::Call c;
@@ -642,8 +679,13 @@ bool Engine::drafter_draft(int32_t anchor, int64_t pos, int max_drafts, int32_t*
     cudaMemcpyAsync(S.dbpos, hp, sizeof hp, cudaMemcpyHostToDevice, stream);
     basalt::kernels::PdlScope pdl(true, true);
 
-    // block input embeddings: the anchor and mask rows, without the model's embedding norm
-    mm::embed_rows(m.embed.w, m.embed.scale, m.embed.rows, S.dtok, B, E, m.cfg.eps, S.dx, stream, false);
+    // block input embeddings: the anchor and mask rows, without the model's embedding norm;
+    // rows 1..B-1 are the same mask row, so embed it once and copy it.
+    mm::embed_rows(m.embed.w, m.embed.scale, m.embed.rows, S.dtok, 2, E, m.cfg.eps, S.dx, stream, false);
+    if (B > 2 && !broadcast_row_f32(S.dx, S.dx + E, E, 2, B - 2, stream)) {
+        err = "drafter embed broadcast failed";
+        return false;
+    }
 
     dflash2::Shape sh;
     sh.H = E;
@@ -659,6 +701,8 @@ bool Engine::drafter_draft(int32_t anchor, int64_t pos, int max_drafts, int32_t*
     sc.bq = S.dbq; sc.bk = S.dck; sc.bv = S.dcv;
     sc.bqo = S.dbqo; sc.battn = S.attn_scratch; sc.bao = S.dbao;
     sc.tmp = S.dtmp; sc.h = S.dh; sc.bpos = S.dbpos;
+    sc.act16 = S.dact;
+    sc.act16_out = reinterpret_cast<uint16_t*>(S.dh);
 
     dflash2::Seg sg;
     sg.dk = m.draft_ring_k.data();
@@ -782,11 +826,13 @@ bool Engine::generate(const std::vector<int32_t>& prompt, int max_new, int spec_
     const bool greedy = opt.greedy || opt.temperature <= 0.0f;
     int spec = greedy ? spec_drafts : 0;
     if (!m.has_drafter) spec = 0;
-    // Verification computes at most 8 rows in one weight pass (the int8/mmvq window
-    // and wgemm n8 tile); deeper requests are capped to 7 drafts, and the 7th draft
-    // is dropped when rolling acceptance is too low to pay for the 8th row.
-    const int spec_cap = std::min(spec, 7);
-    int spec_eff = spec_cap;
+    // Up to 8 rows run one 8-column weight pass; 9..16 rows use the 16-column kernels.
+    // Start with at most 7 drafts and only widen to the full block when rolling
+    // acceptance is high enough to pay for the twice-wide verification pass.
+    const int spec_cap = std::min(spec, 15);
+    const int low_cap = std::min(spec_cap, 7);
+    bool use_high = false;
+    int spec_eff = low_cap;
     int hist_acc[4] = {0, 0, 0, 0}, hist_nd[4] = {0, 0, 0, 0};
     int hist_n = 0, hist_i = 0;
     int64_t pos = (int64_t) prompt.size();
@@ -845,10 +891,17 @@ bool Engine::generate(const std::vector<int32_t>& prompt, int max_new, int spec_
                         hist_nd[hist_i] = nd;
                         hist_i = (hist_i + 1) & 3;
                         if (hist_n < 4) ++hist_n;
-                        if (hist_n >= 2) {
+                        if (hist_n >= 1) {
                             int ha = 0, hd = 0;
                             for (int hi = 0; hi < hist_n; ++hi) { ha += hist_acc[hi]; hd += hist_nd[hi]; }
-                            spec_eff = (ha * 4 < hd) ? 6 : spec_cap;
+                            if (spec_cap > 7) {
+                                if (use_high) {
+                                    if (ha * 100 < hd * 35) use_high = false;
+                                } else if (ha * 2 >= hd * 1) {
+                                    use_high = true;
+                                }
+                            }
+                            spec_eff = use_high ? spec_cap : ((ha * 4 < hd) ? 6 : low_cap);
                         }
                     }
                     if (!cont || stop) break;

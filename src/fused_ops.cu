@@ -3,7 +3,6 @@
 
 #include <cuda_runtime.h>
 
-
 #include <cstddef>
 #include <cstdint>
 
@@ -87,10 +86,28 @@ post_attn_norm_kernel(float* __restrict__ x, float* __restrict__ y,
 #pragma unroll
     for (int j = 0; j < kHeld; ++j)
         if (j < n) yr[tid + j * kThreads] = xv[j] * scale * nv[j];
+}
 
+__global__ void broadcast_row_f32_kernel(float* __restrict__ dst, const float* __restrict__ src, int width,
+                                         int first, int rows) {
+    basalt::kernels::pdl_wait();
+    basalt::kernels::pdl_launch_dependents();
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= width) return;
+    const float v = src[c];
+    for (int r = blockIdx.y; r < rows; r += gridDim.y)
+        dst[(size_t) (first + r) * width + c] = v;
 }
 
 }  // namespace
+
+bool broadcast_row_f32(float* dst, const float* src, int width, int first, int rows, void* stream) {
+    if (!dst || !src || width <= 0 || rows <= 0) return true;
+    const dim3 grid((unsigned) ((width + 255) / 256), (unsigned) rows);
+    basalt::kernels::launch_pdl(broadcast_row_f32_kernel, grid, dim3(256), 0, static_cast<cudaStream_t>(stream),
+                                dst, src, width, first, rows);
+    return cudaGetLastError() == cudaSuccess;
+}
 
 bool fused_post_attn_norm(float* x, float* y, const float* w_post, float eps_post,
                           const float* w_ffn, float eps_ffn, int rows, int width, void* stream) {

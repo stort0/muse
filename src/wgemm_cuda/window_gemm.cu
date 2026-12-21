@@ -407,7 +407,8 @@ void pack(const float* x, int64_t ld_x, int64_t K, int T, void* act, void* strea
     const int64_t n = (int64_t) T * K;
     if (ld_x == K && (K & 3) == 0 && (((uintptr_t) x | (uintptr_t) act) & 15) == 0) {
         const int64_t n4 = n >> 2;
-        launch_pdl(pack_vec4_kernel, dim3((unsigned) ((n4 + 255) / 256)), dim3(256), 0, (cudaStream_t) stream,
+        const unsigned threads = n4 <= 65536 ? 128 : 256;
+        launch_pdl(pack_vec4_kernel, dim3((unsigned) ((n4 + threads - 1) / threads)), dim3(threads), 0, (cudaStream_t) stream,
                    reinterpret_cast<const float4*>(x), n4, reinterpret_cast<uint2*>(act));
     } else {
         launch_pdl(pack_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, x, ld_x, K, n,
@@ -463,6 +464,7 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
         refuse("matrices", c);
     if (c.act_out && c.epi != Epilogue::SwiGLU) refuse("bf16 rows out of a product other than SwiGLU", c);
     if (c.K % p.k->ch != 0) refuse("K is not a multiple of the chunk", c);
+    if (c.fmt != Format::F8 && (((uintptr_t) act) & 31) != 0) refuse("unaligned activations", c);
     for (int i = 0; i < c.n; ++i) {
         if (((uintptr_t) c.m[i].w & 15) != 0) refuse("unaligned matrix", c);
         if (c.fmt == Format::Nvfp4 && c.m[i].rows % 128 != 0) refuse("NVFP4 rows not a multiple of 128", c);
@@ -471,10 +473,20 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     const int64_t pr = part_rows(c);
     if (p.ks > 1 && ((size_t) groups * p.ks * kRows * pr > ws.partial_floats || (size_t) groups * p.tiles > ws.tickets_n))
         refuse("workspace too small", c);
-    const int nt = T > 32 ? 8 : T > 16 ? 4 : T > 8 ? 2 : 1;   // 8-column tiles; a row's sums are the same in any
+    const int nt = T > 48 ? 8 : T > 32 ? 6 : T > 16 ? 4 : T > 8 ? 2 : 1;   // 8-column tiles; a row's sums are the same in any
     // an NVFP4 window runs the wide blocks over the plan's slices (the same sums), its tiles their rows'
     const bool wide = c.fmt == Format::Nvfp4;
-    const Kernel& k = !wide ? kernel_for(c, nt) : c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt) : detail::nvfp4_wide(nt);
+    // 64-row SwiGLU tiles with a 4-stage TMA ring stay ahead of 128-row 2-stage tiles at decode widths.
+    const bool swiglu_128 = false;
+    int wmode = 0;
+    if (wide && c.epi != Epilogue::SwiGLU && (nt == 1 || nt == 2)) {
+        const bool small_out = c.n == 1 && c.m[0].rows == 8704 && c.K == 6656;
+        const bool big_head = c.n == 1 && c.m[0].rows >= 100000;
+        if (small_out || big_head) wmode = 2;
+        else if (nt == 2 && c.K != 19968) wmode = 1;
+    }
+    const Kernel& k = !wide ? kernel_for(c, nt)
+                            : c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt, swiglu_128) : detail::nvfp4_wide(nt, wmode);
     const int64_t R = resident(k);   // (also its smem allowance)
     int tiles = p.tiles, grid = p.grid;
     if (wide) {
