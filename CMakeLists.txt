@@ -100,7 +100,9 @@ add_library(muse_core STATIC src/manifest.cpp src/model.cpp src/engine.cpp src/v
   src/wgemm_cuda/window_gemm.cu src/wgemm_cuda/window_gemm_f8.cu src/wgemm_cuda/window_gemm_nvfp4.cu)
 target_include_directories(muse_core PUBLIC
   ${BASALT_SOURCE_DIR}/include ${BASALT_SOURCE_DIR}/src src ${CUDAToolkit_INCLUDE_DIRS})
-target_compile_options(muse_core PUBLIC -O3 -g -mavx512f -mavx512dq -mavx512bw -mavx512vl -mfma)
+# Basalt targets x86-64 AVX2+FMA as its CPU floor (AVX-512 paths are compiled
+# separately and runtime-probed). Muse's own host TUs only need that baseline.
+target_compile_options(muse_core PUBLIC -O3 -g -mavx2 -mfma)
 target_link_libraries(muse_core PUBLIC
   ${BASALT_LIBS}
   CUDA::cudart CUDA::cuda_driver Threads::Threads
