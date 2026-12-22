@@ -1,9 +1,13 @@
 # muse — Muse Glimmer 1.5 30B inference engine
 
-Targeted at `sm_120` (**RTX 5080 16 GB**/**RTX 5070 Ti 16GB**/**RTX 5060 Ti 16GB**,
-CUDA **13.5**) with an **AVX2** host.
+Targeted at `sm_120` **16GB** cards (**RTX 5080 16 GB**/**RTX 5070 Ti 16GB**/**RTX 5060 Ti 16GB**) with an **AVX2** CPU.
 
-Download the model on [HuggingFace](https://huggingface.co/stort0/Muse-Glimmer-1.5-30B-Muse).
+Allows using **262k context** in 16GB of VRAM at full [speed](#measured-on-rtx-5080-16-gb).
+
+Download the model on [**🤗 HuggingFace**](https://huggingface.co/stort0/Muse-Glimmer-1.5-30B-Muse) or [build it manually](#prepare--quantize--pack-from-scratch).
+
+> [!TIP]
+> If you own a 5090, just use [basalt](https://github.com/jesdga95/basalt).
 
 ## Build
 
@@ -34,16 +38,13 @@ cmake --build build -j
 ./build/muse model.muse --ctx 8192 --spec 15 \
   --prompt "The capital of France is" --max-tokens 64
 
-# OpenAI-compatible server (default 127.0.0.1:8080, served model id muse-glimmer-1.5-30b)
+# OpenAI-compatible server
 ./build/muse model.muse --serve --host 127.0.0.1 --port 8080
 
-# plain vs speculative (outputs must be identical in greedy mode)
+# plain vs speculative
 ./build/muse model.muse --ctx 8192 --spec 0  --prompt "..." --print-ids --no-stop-eos
 ./build/muse model.muse --ctx 8192 --spec 7  --prompt "..." --print-ids --no-stop-eos
 ./build/muse model.muse --ctx 8192 --spec 15 --prompt "..." --print-ids --no-stop-eos
-
-# validation log-likelihood
-./build/muse model.muse --spec 0 --score-file /tmp/opencode/val_all.txt
 
 # image prompt
 ./build/muse model.muse --ctx 8192 --spec 15 \
@@ -96,23 +97,22 @@ python3 tools/build_model.py \
   --out /path/to/model.muse
 ```
 
-The mixed MLP type map is planned from the bundled `tools/quant_rank.json` unless you
-pass `--type-map` to reuse or write one.
-
 Without `--nvfp4`, the BF16 model is used for everything, but the resulting model.muse
 **will be slower and slightly less accurate**.
 
 ## Measured on RTX 5080 16 GB
 
+> [!NOTE]
 > BASE AVAILABLE VRAM: `16217MiB`
 
 | configuration | weights | KV | draft rings | scratch |  free VRAM |
 |---    |---:|---:|---:|---:|---:|
-| ctx 8192, spec 0 | 11794.5 MiB | 142.6 MiB | 0 | 386.7 MiB | 3198.9 MiB |
-| ctx 8192, spec 15 | 13577.4 MiB | 142.6 MiB | 41.2 MiB | 450.0 MiB | 1308.9 MiB |
-| ctx 131072, spec 15 | 13577.4 MiB | 581.3 MiB | 41.2 MiB | 450.0 MiB | 870.9 MiB |
-| ctx 262144, spec 0 | 11794.5 MiB | 1049.3 MiB | 0 | 386.7 MiB | 2292.9 MiB |
-| ctx 262144, spec 15 | 13577.4 MiB | 1049.3 MiB | 41.2 MiB | 450.0 MiB | 402.9 MiB |
+| ctx 8192, spec 0 | 11794.5 MiB | 142.6 MiB | 0 | 386.7 MiB | 3197.6 MiB |
+| ctx 8192, spec 15 | 13577.4 MiB | 142.6 MiB | 41.2 MiB | 450.0 MiB | 1307.6 MiB |
+| ctx 131072, spec 0 | 11794.5 MiB | 581.3 MiB | 0 | 386.7 MiB | 2759.6 MiB |
+| ctx 131072, spec 15 | 13577.4 MiB | 581.3 MiB | 41.2 MiB | 450.0 MiB | 869.6 MiB |
+| ctx 262144, spec 0 | 11794.5 MiB | 1049.3 MiB | 0 | 386.7 MiB | 2291.6 MiB |
+| ctx 262144, spec 15 | 13577.4 MiB | 1049.3 MiB | 41.2 MiB | 450.0 MiB | 401.6 MiB |
 
 “Free VRAM” is measured **after** the startup warmup (all runtime caches/modules loaded).
 
