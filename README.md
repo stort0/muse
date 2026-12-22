@@ -81,7 +81,6 @@ python3 tools/build_model.py \
   --nvfp4 /path/to/Muse-Glimmer-1.5-30B-NVFP4-snapshot \
   --assistant /path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant-snapshot \
   --imatrix /path/to/imatrix_unsloth.gguf_file \
-  --type-map /path/to/typemap.json \
   --mlp-sidecar /path/to/mlp_bf16.bin \
   --mlp-index /path/to/mlp_bf16.json \
   --out /path/to/model.muse
@@ -96,6 +95,9 @@ python3 tools/build_model.py \
   --mlp-index /path/to/mlp_bf16.json \
   --out /path/to/model.muse
 ```
+
+The mixed MLP type map is planned from the bundled `tools/quant_rank.json` unless you
+pass `--type-map` to reuse or write one.
 
 Without `--nvfp4`, the BF16 model is used for everything, but the resulting model.muse
 **will be slower and slightly less accurate**.

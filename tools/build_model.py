@@ -10,7 +10,9 @@ Inputs:
     drafter weights;
   * optional llama.cpp imatrix (unsloth/Muse-Glimmer-1.5-30B-GGUF,
     imatrix_unsloth.gguf_file): activation-importance matrix for quantizing the target
-    MLP directly from BF16.
+    MLP directly from BF16;
+  * bundled quantization-error ranking (tools/quant_rank.json): used to plan the mixed
+    MLP type map when --type-map is omitted.
 
 The target MLP is quantized in one step from BF16 to the mixed IQ4_XS / IQ3_XXS /
 IQ3_S / Q4_K map (never requantized from NVFP4). With --nvfp4, target
@@ -28,12 +30,11 @@ Full build of the exact original pack (quantize MLP + pack released NVFP4 target
         --assistant /path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant-snapshot \\
         --out /path/to/model.muse \\
         --imatrix /path/to/imatrix_unsloth.gguf_file \\
-        --type-map /path/to/typemap_final.json \\
         --mlp-sidecar /path/to/mlp_bf16_opt8700.bin \\
         --mlp-index /path/to/mlp_bf16_opt8700.json
 
-    # If --type-map does not exist yet, also pass --rank /path/to/rank.json to
-    # plan it at --type-map.
+    # Omit --type-map to plan the mixed MLP map from tools/quant_rank.json;
+    # pass --type-map PATH to reuse an existing map (or write a new one there).
 
 Reuse existing quantized MLP output (explicit --reuse-mlp flag):
 
@@ -76,6 +77,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 LLAMA_CPP_DIR = ROOT / "third_party" / "llama.cpp"
 LLAMA_CPP_BUILD_DIR = ROOT / "build" / "llama.cpp"
+QUANT_RANK_PATH = ROOT / "tools" / "quant_rank.json"
 MIB = 1 << 20
 QK_K = 256
 
@@ -104,6 +106,8 @@ def align_up(v: int, a: int) -> int:
 
 
 def plan_type_map(rank_path: Path, budget_mib: float, out_path: Path) -> None:
+    if not rank_path.is_file():
+        raise SystemExit(f"quantization error ranking not found: {rank_path}")
     rows = json.loads(rank_path.read_text())
     base_bytes = sum(TYPE_BYTES["IQ3_S"] for _ in rows)
     base_e = sum(x["err"]["IQ3_S"][0] for x in rows)
@@ -1434,9 +1438,8 @@ def main():
     ap.add_argument("--imatrix", default="",
                     help="llama.cpp imatrix GGUF path (required unless --reuse-mlp)")
     ap.add_argument("--type-map", default="",
-                    help="explicit type map JSON path (required unless --reuse-mlp)")
-    ap.add_argument("--rank", default="",
-                    help="explicit quantization error ranking JSON path (required if --type-map does not exist)")
+                    help="optional explicit type map JSON path (default: plan from tools/quant_rank.json; "
+                         "if the path does not exist, plan and write it there)")
     ap.add_argument("--budget-mib", type=float, default=8700.0, help="MLP size budget when planning a type map")
     ap.add_argument("--threads", type=int, default=os.cpu_count() or 8)
     ap.add_argument("--chunk-rows", type=int, default=64)
@@ -1468,29 +1471,31 @@ def main():
         if not sidecar.is_file() or not index.is_file():
             raise SystemExit(
                 f"existing MLP sidecar/index not found ({sidecar}, {index}); "
-                "omit --reuse-mlp and pass --imatrix/--type-map to quantize it")
+                "omit --reuse-mlp and pass --imatrix to quantize it")
         print(f"[mlp] reusing {sidecar} + {index}", flush=True)
     else:
         if not args.imatrix:
             raise SystemExit("--imatrix PATH is required unless --reuse-mlp is given")
-        if not args.type_map:
-            raise SystemExit("--type-map PATH is required unless --reuse-mlp is given")
         imatrix = Path(args.imatrix).resolve()
         if not imatrix.is_file():
             raise SystemExit(f"imatrix not found: {imatrix}")
-        type_map = Path(args.type_map).resolve()
-        if not type_map.is_file():
-            if not args.rank:
-                raise SystemExit(
-                    f"type map {type_map} does not exist; pass --rank PATH to plan it")
-            rank = Path(args.rank).resolve()
-            if not rank.is_file():
-                raise SystemExit(f"quantization error ranking not found: {rank}")
-            plan_type_map(rank, args.budget_mib, type_map)
-        cache = Path(args.cache_dir).resolve() if args.cache_dir else None
-        lib_path = build_llama_cpp(args.threads)
-        quantize_mlp(bf_path, imatrix, type_map, sidecar, index, str(lib_path),
-                     args.threads, args.chunk_rows, cache)
+        type_map_tmp = None
+        try:
+            if args.type_map:
+                type_map = Path(args.type_map).resolve()
+                if not type_map.is_file():
+                    plan_type_map(QUANT_RANK_PATH, args.budget_mib, type_map)
+            else:
+                type_map_tmp = Path(tempfile.mkdtemp(prefix="muse_typemap_"))
+                type_map = type_map_tmp / "type_map.json"
+                plan_type_map(QUANT_RANK_PATH, args.budget_mib, type_map)
+            cache = Path(args.cache_dir).resolve() if args.cache_dir else None
+            lib_path = build_llama_cpp(args.threads)
+            quantize_mlp(bf_path, imatrix, type_map, sidecar, index, str(lib_path),
+                         args.threads, args.chunk_rows, cache)
+        finally:
+            if type_map_tmp is not None:
+                shutil.rmtree(type_map_tmp, ignore_errors=True)
 
     sidecar_index = json.loads(index.read_text())
     bf_cfg = json.loads((bf_path / "config.json").read_text())
