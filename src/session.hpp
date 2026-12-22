@@ -57,11 +57,17 @@ public:
     bool forward_prompt_chunk(const int32_t* tokens, int rows, int64_t pos0, std::string& err,
                               const std::vector<ImageEmbedding>* images = nullptr, bool last_chunk = true,
                               bool taps = true);
-    bool forward_decode(const int32_t* tokens, int rows, int64_t pos0, std::string& err);
+    // tree (optional): the rows are its first `rows` nodes, node t at position pos0 + depth(t) with its k/v in the cell
+    // of pos0 + t; each row sees only its ancestors, so it gets the bits of a plain window over its own path.
+    bool forward_decode(const int32_t* tokens, int rows, int64_t pos0, std::string& err,
+                        const basalt::kernels::DraftTree* tree = nullptr);
+    // Move a verified tree path (node path[k] at depth k) to rows 0 .. len - 1: KV cells and drafter taps.
+    bool keep_tree_path(const int* path, int len, int64_t pos0, std::string& err);
     bool head_from_x(const float* x_rows, int rows, bool softcap);
 
     bool drafter_commit(const float* dacc, int n, int64_t pos, std::string& err);
-    bool drafter_draft(int32_t anchor, int64_t pos, int max_drafts, int32_t* out_ids, int& n_ids, std::string& err);
+    // Best-first draft tree of up to max_drafts + 1 nodes (node 0 = anchor), at most max_drafts deep.
+    bool drafter_draft(int32_t anchor, int64_t pos, int max_drafts, basalt::kernels::DraftTree& tree, std::string& err);
 
     bool sample_rows(const float* logits, int rows, const SampleOptions& opt, uint64_t counter,
                      std::vector<int32_t>& picks, std::string& err);
@@ -78,7 +84,8 @@ private:
     void mmq_run(const Linear& l, const void* xq, float* dst, int rows);
     int64_t full_keys_of(int64_t last) const;
     basalt::kernels::RopeSpec draft_rope() const;
-    bool stage_tokens_positions(const int32_t* tokens, int rows, int64_t pos0);
+    bool stage_tokens_positions(const int32_t* tokens, int rows, int64_t pos0,
+                                const basalt::kernels::DraftTree* tree = nullptr);
 };
 
 }  // namespace muse

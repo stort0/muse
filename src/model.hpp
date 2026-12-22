@@ -82,6 +82,10 @@ struct Scratch {
     float *dsel = nullptr, *dlp = nullptr, *dlp_scratch = nullptr, *dpairs = nullptr;
     int32_t *dtok = nullptr, *dbpos = nullptr, *dcpos = nullptr, *dids = nullptr;
     float *dconf = nullptr;
+    // draft tree: the drafter's best-first tree, its score scale by depth, and the window rows' key tables
+    void *dtree = nullptr;          // basalt::kernels::DraftTree
+    float *dtree_scale = nullptr;   // [16]
+    int32_t *tree_tab = nullptr;    // [16][museglimmer::kTreeSlots]
     int32_t *bounds_dev = nullptr, *iota_dev = nullptr;
     int32_t *pick_dev = nullptr, *tok_dev = nullptr, *pos_dev = nullptr;
 

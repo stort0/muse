@@ -18,22 +18,69 @@
 #include <thread>
 #include <vector>
 
+struct MuseApiModelKv {
+    std::vector<std::string> supported = {"fp16", "fp8", "int8", "nvfp4"};
+    std::string default_format = "fp16";
+    std::vector<std::string> experimental;
+};
+
+template <>
+struct glz::meta<MuseApiModelKv> {
+    static constexpr auto value = glz::object(
+        "supported", &MuseApiModelKv::supported,
+        "default", &MuseApiModelKv::default_format,
+        "experimental", &MuseApiModelKv::experimental);
+};
+
 namespace muse {
 
 namespace {
 
 using Json = glz::generic;
 
+struct ApiModelStatus {
+    std::string value = "loaded";
+};
+
+struct ApiModelMeta {
+    long long n_ctx = 0;
+};
+
+struct ApiModelArchitecture {
+    std::vector<std::string> input_modalities;
+    std::vector<std::string> output_modalities = {"text"};
+};
+
+struct ApiModelReasoning {
+    std::vector<std::string> supported_efforts = {"xhigh", "high", "medium", "low", "none"};
+    std::string default_effort = "xhigh";
+};
+
+struct ApiModelBasalt {
+    int gpus = 1;
+    std::vector<int> gpu_ids = {0};
+};
+
 struct ApiModel {
     std::string id;
     std::string object = "model";
-    long long created = 1734652800;
-    std::string owned_by = "muse";
+    long long created = 0;
+    std::string owned_by = "basalt";
+    std::string source = "preset";
+    ApiModelStatus status;
+    bool asleep = false;
+    ApiModelMeta meta;
+    ApiModelArchitecture architecture = {{"text"}, {"text"}};
+    ApiModelReasoning reasoning;
+    MuseApiModelKv kv;
+    ApiModelBasalt basalt;
+    long long context_length = 0;
 };
 
 struct ApiModelList {
     std::string object = "list";
     std::vector<ApiModel> data;
+    std::vector<ApiModel> models;
 };
 
 struct ApiErrorBody {
@@ -128,6 +175,7 @@ struct ApiCompletionChunk {
 struct ServerState {
     Engine* eng = nullptr;
     ServerOptions opts;
+    long long created = 0;
     std::vector<int32_t> stop_ids;
     std::mutex engine_mu;
     std::mutex active_mu;
@@ -167,9 +215,12 @@ std::string write_json(const T& value) {
     return out;
 }
 
-ApiModel model_obj(const ServerOptions& opts) {
+ApiModel model_obj(const ServerOptions& opts, long long created, long long context) {
     ApiModel m;
     m.id = opts.model_id;
+    m.created = created;
+    m.meta.n_ctx = context;
+    m.context_length = context;
     return m;
 }
 
@@ -735,6 +786,7 @@ bool run_server(Engine& eng, const ServerOptions& opts, std::string& err) {
     auto st = std::make_shared<ServerState>();
     st->eng = &eng;
     st->opts = opts;
+    st->created = unix_now();
     std::string terr;
     for (const char* lit : {"<|eot|>", "<|end_of_text|>"}) {
         int32_t id = -1;
@@ -748,12 +800,13 @@ bool run_server(Engine& eng, const ServerOptions& opts, std::string& err) {
 
     auto get_models = [st](const glz::request&, glz::response& res) {
         ApiModelList list;
-        list.data.push_back(model_obj(st->opts));
+        list.data.push_back(model_obj(st->opts, st->created, st->eng->m.context));
+        list.models = list.data;
         res.json(list);
     };
     auto get_model = [st](const glz::request& req, glz::response& res) {
         const std::string id = req.params.at("id");
-        if (id == st->opts.model_id) res.json(model_obj(st->opts));
+        if (id == st->opts.model_id) res.json(model_obj(st->opts, st->created, st->eng->m.context));
         else res.status(404).json(error_obj("model not found: " + id));
     };
     auto chat = [st](glz::request& req, glz::streaming_response& res) {

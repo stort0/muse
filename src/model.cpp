@@ -612,6 +612,9 @@ bool Model::load(const std::string& manifest_path, int64_t ctx, bool load_drafte
             S.dcpos = cv.take<int32_t>((size_t) maxR * 3);
             S.dids = cv.take<int32_t>((size_t) 16);
             S.dconf = cv.take<float>((size_t) 16);
+            S.dtree = cv.take<bk::DraftTree>((size_t) 1);
+            S.dtree_scale = cv.take<float>((size_t) 16);
+            S.tree_tab = cv.take<int32_t>((size_t) 16 * mm::kTreeSlots);
             S.bounds_dev = cv.take<int32_t>((size_t) 2);
             S.iota_dev = cv.take<int32_t>((size_t) maxR);
             S.pick_dev = cv.take<int32_t>((size_t) 16);

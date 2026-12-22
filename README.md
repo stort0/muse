@@ -111,12 +111,12 @@ Without `--nvfp4`, the BF16 model is used for everything, but the resulting mode
 
 “Free VRAM” is measured **after** the startup warmup (all runtime caches/modules loaded).
 
-Deterministic `muse-bench` results *(ctx 8192, pp 512, tg 128, spec 15, prompt chunk 1024,
+Deterministic `muse-bench` results *(ctx 16384, pp 8192, tg 1024, spec 15, prompt chunk 1024,
 temp 0, median of 5 runs)*:
 
 | input | pp tok/s | tg tok/s |
 |---|---:|---:|
-| prose   | 4220.26 | 104.39 |
-| code  | 4095.34 | 526.23 |
-| structured  | 4189.99 | 241.76 |
-| **geomean all** | **4168.19** | **236.81** |
+| prose   | 3877.12 | 115.88 |
+| code  | 3868.14 | 229.85 |
+| structured  | 3862.64 | 382.58 |
+| **geomean all** | **3869.29** | **216.80** |

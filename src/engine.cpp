@@ -107,9 +107,17 @@ bool Engine::init(const std::string& manifest_path, int64_t ctx, int spec_drafts
         if (!forward_decode(toks, 16, 0, err)) return false;
         if (m.has_drafter) {
             if (!drafter_commit(m.S.dacc, 16, 0, err)) return false;
-            int32_t ids[16];
-            int n_ids = 0;
-            if (!drafter_draft(0, 16, 6, ids, n_ids, err)) return false;
+            // The drafter's stated chances run high; softer scores (x 0.6) spend more nodes on alternatives near the root.
+            float scale[16];
+            std::fill(scale, scale + 16, 0.6f);
+            cudaMemcpy(m.S.dtree_scale, scale, sizeof scale, cudaMemcpyHostToDevice);
+            basalt::kernels::DraftTree tree;
+            if (!drafter_draft(0, 16, 15, tree, err)) return false;
+            // the tree window's kernels, on a two-branch tree
+            tree.n_nodes = 3;
+            for (int k = 0; k < 3; ++k) { tree.tokens[k] = 0; tree.parent[k] = k ? 0 : -1; tree.depth[k] = k ? 1 : 0; }
+            const int path[2] = {0, 2};
+            if (!forward_decode(toks, 3, 0, err, &tree) || !keep_tree_path(path, 2, 0, err)) return false;
             draft_from = 0;
             draft_end = 0;
         }
@@ -174,9 +182,10 @@ void Engine::mmq_run(const Linear& l, const void* xq, float* dst, int rows) {
     static_cast<mmq::Context*>(m.mmq_ctx)->run(p, stream);
 }
 
-bool Engine::stage_tokens_positions(const int32_t* tokens, int rows, int64_t pos0) {
+bool Engine::stage_tokens_positions(const int32_t* tokens, int rows, int64_t pos0,
+                                    const basalt::kernels::DraftTree* tree) {
     std::vector<int32_t> pos((size_t) rows);
-    for (int i = 0; i < rows; ++i) pos[(size_t) i] = (int32_t) (pos0 + i);
+    for (int i = 0; i < rows; ++i) pos[(size_t) i] = (int32_t) (pos0 + (tree ? tree->depth[i] : i));
     cudaMemcpyAsync(m.S.tok_dev, tokens, (size_t) rows * 4, cudaMemcpyHostToDevice, stream);
     cudaMemcpyAsync(m.S.pos_dev, pos.data(), (size_t) rows * 4, cudaMemcpyHostToDevice, stream);
     return true;
@@ -319,14 +328,25 @@ bool Engine::forward_prompt_chunk(const int32_t* tokens, int rows, int64_t pos0,
     return true;
 }
 
-bool Engine::forward_decode(const int32_t* tokens, int rows, int64_t pos0, std::string&) {
+bool Engine::forward_decode(const int32_t* tokens, int rows, int64_t pos0, std::string& err,
+                            const basalt::kernels::DraftTree* tree) {
     const Config& g = m.cfg;
     Scratch& S = m.S;
     const int E = g.n_embd, F = g.n_ff;
     const int64_t qd = S.qd, kd = S.kd, QG = S.QG;
     const float qscale = g.q_scale / std::sqrt((float) g.hd);
 
-    if (!stage_tokens_positions(tokens, rows, pos0)) return false;
+    if (tree && (rows > 16 || rows > tree->n_nodes || !S.tree_tab)) { err = "bad draft tree window"; return false; }
+    if (!stage_tokens_positions(tokens, rows, pos0, tree)) return false;
+    if (tree) {
+        int32_t tab[16 * mm::kTreeSlots] = {};
+        for (int r = 0; r < rows; ++r) {
+            int32_t* row = tab + (size_t) r * mm::kTreeSlots;
+            row[0] = (int32_t) pos0;
+            for (int u = r; u >= 0; u = tree->parent[u]) row[1 + tree->depth[u]] = (int32_t) (pos0 + u);
+        }
+        cudaMemcpyAsync(S.tree_tab, tab, (size_t) rows * mm::kTreeSlots * 4, cudaMemcpyHostToDevice, stream);
+    }
     basalt::kernels::PdlScope pdl(true, true);
     mm::embed_rows(m.embed.w, m.embed.scale, m.embed.rows, S.tok_dev, rows, E, g.eps, S.x, stream, true);
     const int64_t full_keys = full_keys_of(pos0 + rows - 1);
@@ -361,7 +381,7 @@ bool Engine::forward_decode(const int32_t* tokens, int rows, int64_t pos0, std::
         p.q_out = S.qp;
         p.kv.at.n = 0;
         p.kv.c[0] = seg_of(l);
-        p.tree = nullptr;
+        p.tree = tree ? S.tree_tab : nullptr;
         p.warm_keys = 8192;
         mm::attn_prep(p, rows, stream);
 
@@ -380,7 +400,7 @@ bool Engine::forward_decode(const int32_t* tokens, int rows, int64_t pos0, std::
         a.max_keys = L.sh.window > 0 ? std::min<int64_t>(L.sh.window, last_pos1) : last_pos1;
         a.scratch = S.attn_scratch;
         a.act = S.act;
-        a.tree = nullptr;
+        a.tree = tree ? S.tree_tab : nullptr;
         mm::attn_decode(a, rows, stream);
         {
             wg::Call c;
@@ -505,6 +525,26 @@ bool Engine::forward_decode(const int32_t* tokens, int rows, int64_t pos0, std::
         }
     }
     head_from_x(S.x, rows, true);
+    return true;
+}
+
+bool Engine::keep_tree_path(const int* path, int len, int64_t pos0, std::string& err) {
+    if (len <= 1 || path[len - 1] == len - 1) return true;   // already in place (nodes on a path only rise)
+    if (len > 16 || m.cfg.n_layers > mm::kTreeLayers) { err = "bad draft tree path"; return false; }
+    mm::TreeCompact tc;
+    tc.n = m.cfg.n_layers;
+    for (int l = 0; l < tc.n; ++l) {
+        tc.c[l] = seg_of(l);
+        tc.cell_bytes[l] = (int32_t) mm::kv_cell_bytes(m.layers[(size_t) l].kv_type, m.cfg.n_kv, m.cfg.hd);
+    }
+    tc.w0 = pos0;
+    tc.len = len;
+    for (int k = 0; k < len; ++k) tc.path[k] = path[k];
+    mm::tree_compact(tc, stream);
+    const size_t E = (size_t) m.cfg.n_embd;
+    for (int k = 1; k < len; ++k)   // rising, so no source is overwritten before it is read
+        if (path[k] != k)
+            cudaMemcpyAsync(m.S.dacc + (size_t) k * E, m.S.dacc + (size_t) path[k] * E, E * 4, cudaMemcpyDeviceToDevice, stream);
     return true;
 }
 
@@ -679,8 +719,8 @@ struct DraftOps {
 
 }  // namespace
 
-bool Engine::drafter_draft(int32_t anchor, int64_t pos, int max_drafts, int32_t* out_ids, int& n_ids, std::string& err) {
-    n_ids = 0;
+bool Engine::drafter_draft(int32_t anchor, int64_t pos, int max_drafts, basalt::kernels::DraftTree& tree, std::string& err) {
+    tree.n_nodes = 0;
     if (!m.has_drafter) return true;
     const DraftWeights& D = m.draftw;
     Scratch& S = m.S;
@@ -757,13 +797,12 @@ bool Engine::drafter_draft(int32_t anchor, int64_t pos, int max_drafts, int32_t*
         wg::gemm(c, S.dact, Rh, S.ws, stream);
     }
     basalt::kernels::row_logprobs(S.hraw, Rh, m.cfg.n_vocab, S.dtok + 1, D.top_k, S.dlp, S.dlp_scratch, stream, m.head.rows);
-    basalt::kernels::CandidateDraw draw;
-    basalt::kernels::candidate_path(S.dlp, basalt::kernels::kLogprobStride, D.top_k, S.dsel, D.pred, D.succ, D.rank,
-                                    S.dtok, Rh, S.dids, S.dconf, draw, stream, nullptr, nullptr, S.dpairs);
-    cudaMemcpyAsync(out_ids, S.dids, (size_t) Rh * 4, cudaMemcpyDeviceToHost, stream);
+    auto* dtree = static_cast<basalt::kernels::DraftTree*>(S.dtree);
+    basalt::kernels::candidate_tree(S.dlp, basalt::kernels::kLogprobStride, D.top_k, S.dsel, D.pred, D.succ, D.rank, S.dtok,
+                                    Rh, Rh + 1, dtree, stream, S.dtree_scale, S.dtree_scale, S.dpairs);
+    cudaMemcpyAsync(&tree, dtree, sizeof tree, cudaMemcpyDeviceToHost, stream);
     cudaError_t ce = cudaStreamSynchronize(stream);
     if (ce != cudaSuccess) { err = std::string("drafter: ") + cudaGetErrorString(ce); return false; }
-    n_ids = Rh;
     return true;
 }
 
@@ -847,15 +886,17 @@ bool Engine::generate(const std::vector<int32_t>& prompt, int max_new, int spec_
     const bool greedy = opt.greedy || opt.temperature <= 0.0f;
     int spec = greedy ? spec_drafts : 0;
     if (!m.has_drafter) spec = 0;
-    // Up to 8 rows run one 8-column weight pass; 9..16 rows use the 16-column kernels.
-    // Start with at most 7 drafts and only widen to the full block when rolling
-    // acceptance is high enough to pay for the twice-wide verification pass.
+    // The drafter's candidates are verified as a best-first tree: up to 16 rows cost only ~11% more than 8, and spending
+    // them on alternatives near the root pays more than a deeper chain unless the drafter is sure (the tree is then deep).
     const int spec_cap = std::min(spec, 15);
-    const int low_cap = std::min(spec_cap, 7);
-    bool use_high = false;
-    int spec_eff = low_cap;
-    int hist_acc[4] = {0, 0, 0, 0}, hist_nd[4] = {0, 0, 0, 0};
-    int hist_n = 0, hist_i = 0;
+    // Nodes come best first, so the first 8 are a tree too: keep to those when the rest should add under half a token.
+    constexpr float kWideGain = 0.5f;
+    auto verify_rows = [&](const basalt::kernels::DraftTree& t) {
+        if (t.n_nodes <= 8) return t.n_nodes;
+        float p[32] = {1.0f}, gain = 0.0f;
+        for (int k = 1; k < t.n_nodes; ++k) { p[k] = p[t.parent[k]] * t.edge_p[k]; if (k >= 8) gain += p[k]; }
+        return gain > kWideGain ? t.n_nodes : 8;
+    };
     int64_t pos = (int64_t) prompt.size();
     auto t2 = std::chrono::steady_clock::now();
 
@@ -867,27 +908,32 @@ bool Engine::generate(const std::vector<int32_t>& prompt, int max_new, int spec_
     auto at_limit = [&]() { return max_new > 0 && (int64_t) out_tokens.size() >= (int64_t) max_new; };
 
     while (!stop && !at_limit() && pos < m.context) {
-        bool can_draft = spec_eff > 0 && m.has_drafter && pos >= 1 && (pos - 1) >= draft_from && pos <= draft_end &&
+        bool can_draft = spec_cap > 0 && m.has_drafter && pos >= 1 && (pos - 1) >= draft_from && pos <= draft_end &&
                          m.context - pos >= m.draftw.block;
         if (can_draft) {
-            int max_d = std::min({spec_eff, 15, (int) (m.context - pos - 1)});
+            int max_d = (int) std::min<int64_t>(spec_cap, m.context - pos - 1);
+            // the target adds one token itself, so more drafts than that cannot be used
+            if (max_new > 0) max_d = (int) std::min<int64_t>(max_d, (int64_t) max_new - (int64_t) out_tokens.size() - 1);
             if (max_d <= 0) can_draft = false;
             if (can_draft) {
-                int32_t drafts[16];
-                int nd = 0;
-                if (!drafter_draft(cur, pos, max_d, drafts, nd, err)) return false;
-                if (nd <= 0) can_draft = false;
+                basalt::kernels::DraftTree tree;
+                if (!drafter_draft(cur, pos, max_d, tree, err)) return false;
+                const int T = verify_rows(tree);
+                if (T <= 1) can_draft = false;
                 if (can_draft) {
-                    int32_t win[16];
-                    int T = nd + 1;
-                    win[0] = cur;
-                    for (int i = 0; i < nd; ++i) win[1 + i] = drafts[i];
-                    if (!forward_decode(win, T, pos, err)) return false;
+                    bool chain = true;   // a tree without branches is a plain window, whose rows share their key reads
+                    for (int k = 1; k < T; ++k) chain = chain && tree.parent[k] == k - 1;
+                    if (!forward_decode(tree.tokens, T, pos, err, chain ? nullptr : &tree)) return false;
                     if (!sample_rows(m.S.logits, T, opt, sample_counter++, picks, err)) return false;
-                    int acc = 0;
-                    while (acc < nd && picks[(size_t) acc] == drafts[acc]) ++acc;
-                    int32_t next_token = (acc < nd) ? picks[(size_t) acc] : picks[(size_t) nd];
-                    const int L = acc + 1;
+                    // the kept path: from the root, the child holding its parent's pick
+                    int path[16] = {0}, drafts[16], L = 1;
+                    for (int c = 1; c < T; ++c)
+                        if (tree.parent[c] == path[L - 1] && tree.tokens[c] == picks[(size_t) path[L - 1]]) {
+                            drafts[L - 1] = tree.tokens[c];
+                            path[L++] = c;
+                        }
+                    const int acc = L - 1;
+                    const int32_t next_token = picks[(size_t) path[acc]];
                     bool cont = true;
                     for (int j = 0; j < acc && cont; ++j) {
                         out_tokens.push_back(drafts[j]);
@@ -904,31 +950,12 @@ bool Engine::generate(const std::vector<int32_t>& prompt, int max_new, int spec_
                         if (at_limit()) cont = false;
                     }
                     ++stats.rounds;
-                    stats.drafted += nd;
+                    stats.drafted += T - 1;
                     stats.accepted += acc;
                     stats.decoded_rows += T;
-                    if (spec_cap >= 7) {
-                        hist_acc[hist_i] = acc;
-                        hist_nd[hist_i] = nd;
-                        hist_i = (hist_i + 1) & 3;
-                        if (hist_n < 4) ++hist_n;
-                        if (hist_n >= 1) {
-                            int ha = 0, hd = 0;
-                            for (int hi = 0; hi < hist_n; ++hi) { ha += hist_acc[hi]; hd += hist_nd[hi]; }
-                            if (spec_cap > 7) {
-                                if (use_high) {
-                                    if (ha * 100 < hd * 35) use_high = false;
-                                } else if (ha * 2 >= hd * 1) {
-                                    use_high = true;
-                                }
-                            }
-                            spec_eff = use_high ? spec_cap : ((ha * 4 < hd) ? 6 : low_cap);
-                        }
-                    }
                     if (!cont || stop) break;
-                    if (m.has_drafter) {
-                        if (!drafter_commit(m.S.dacc, L, pos, err)) return false;
-                    }
+                    if (!chain && !keep_tree_path(path, L, pos, err)) return false;
+                    if (!drafter_commit(m.S.dacc, L, pos, err)) return false;
                     pos += L;
                     cur = next_token;
                     continue;
