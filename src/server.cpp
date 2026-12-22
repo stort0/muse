@@ -94,10 +94,22 @@ struct ApiErrorResponse {
     ApiErrorBody error;
 };
 
+struct ApiToolCallFunction {
+    std::string name;
+    std::string arguments;
+};
+
+struct ApiToolCall {
+    std::string id;
+    std::string type = "function";
+    ApiToolCallFunction function;
+};
+
 struct ApiOutMessage {
     std::string role = "assistant";
-    std::string content;
+    std::optional<std::string> content;
     std::optional<std::string> reasoning_content;
+    std::optional<std::vector<ApiToolCall>> tool_calls;
 };
 
 struct ApiChatChoice {
@@ -121,10 +133,23 @@ struct ApiChatResponse {
     ApiUsage usage;
 };
 
+struct ApiToolCallFunctionDelta {
+    std::optional<std::string> name;
+    std::optional<std::string> arguments;
+};
+
+struct ApiToolCallDelta {
+    int index = 0;
+    std::optional<std::string> id;
+    std::optional<std::string> type;
+    ApiToolCallFunctionDelta function;
+};
+
 struct ApiDelta {
     std::optional<std::string> role;
     std::optional<std::string> content;
     std::optional<std::string> reasoning_content;
+    std::optional<std::vector<ApiToolCallDelta>> tool_calls;
 };
 
 struct ApiStreamChoice {
@@ -139,6 +164,7 @@ struct ApiChatChunk {
     long long created = 0;
     std::string model;
     std::vector<ApiStreamChoice> choices;
+    std::optional<ApiUsage> usage;
 };
 
 struct ApiCompletionChoice {
@@ -211,6 +237,14 @@ template <class T>
 std::string write_json(const T& value) {
     std::string out;
     auto ec = glz::write<glz::opts{.skip_null_members = false}>(value, out);
+    if (ec) return "{}";
+    return out;
+}
+
+template <class T>
+std::string write_json_omit_null(const T& value) {
+    std::string out;
+    auto ec = glz::write<glz::opts{.skip_null_members = true}>(value, out);
     if (ec) return "{}";
     return out;
 }
@@ -289,6 +323,100 @@ bool extract_message_content(const Json* c, std::string& out, std::string& err) 
     return false;
 }
 
+bool parse_tool_call_json(const Json& jc, ChatToolCall& out, std::string& err) {
+    if (!jc.is_object()) { err = "tool_calls must be a list of objects"; return false; }
+    std::string id;
+    if (get_string(field(jc, "id"), id)) out.id = id;
+    const Json* jf = field(jc, "function");
+    if (!jf) jf = &jc;
+    if (!jf->is_object()) { err = "tool_calls entries must have a function object"; return false; }
+    if (!get_string(field(*jf, "name"), out.name) || out.name.empty()) {
+        err = "each tool call must have a string name";
+        return false;
+    }
+    const Json* a = field(*jf, "arguments");
+    if (!a || a->is_null()) {
+        out.arguments = "{}";
+    } else if (a->is_string()) {
+        out.arguments = a->get_string();
+    } else {
+        out.arguments = write_json(*a);
+    }
+    return true;
+}
+
+bool parse_tool_fn(const Json& jf, ChatToolDef& out, std::string& err) {
+    if (!jf.is_object()) { err = "each tool must be a function object"; return false; }
+    if (!get_string(field(jf, "name"), out.name) || out.name.empty()) {
+        err = "each tool must have a non-empty name";
+        return false;
+    }
+    std::string desc;
+    if (get_string(field(jf, "description"), desc)) out.description = desc;
+    const Json* params = field(jf, "parameters");
+    if (!params) params = field(jf, "inputSchema");
+    if (params && !params->is_null()) {
+        if (!params->is_object()) {
+            err = "tool " + out.name + ": parameters must be a JSON object";
+            return false;
+        }
+        const Json* props = field(*params, "properties");
+        if (props && !props->is_null() && !props->is_object()) {
+            err = "tool " + out.name + ": parameters.properties must be a JSON object";
+            return false;
+        }
+        out.parameters_json = write_json(*params);
+    }
+    bool d = false;
+    if (get_bool(field(jf, "defer_loading"), d)) out.defer_loading = d;
+    return true;
+}
+
+bool parse_tool_def(const Json& jt, ChatToolDef& out, std::string& err) {
+    if (!jt.is_object()) { err = "tools must be a list of tool objects"; return false; }
+    std::string type;
+    get_string(field(jt, "type"), type);
+    if (type == "namespace") {
+        out.is_namespace = true;
+        if (!get_string(field(jt, "name"), out.name) || out.name.empty()) {
+            err = "each namespace tool must have a non-empty name";
+            return false;
+        }
+        std::string desc;
+        if (get_string(field(jt, "description"), desc)) {
+            out.description = desc;
+            out.namespace_description = desc;
+        }
+        bool d = false;
+        if (get_bool(field(jt, "defer_loading"), d)) out.namespace_deferred = d;
+        const Json* members = field(jt, "tools");
+        if (members && !members->is_null()) {
+            if (!members->is_array()) { err = "namespace tool " + out.name + ": tools must be an array"; return false; }
+            for (const Json& jm : members->get_array()) {
+                ChatToolDef member;
+                if (jm.is_object()) {
+                    const Json* fn = field(jm, "function");
+                    if (fn) {
+                        if (!parse_tool_fn(*fn, member, err)) return false;
+                    } else if (!parse_tool_def(jm, member, err)) {
+                        return false;
+                    }
+                } else if (!parse_tool_fn(jm, member, err)) {
+                    return false;
+                }
+                out.namespace_tools.push_back(std::move(member));
+            }
+        }
+        return true;
+    }
+    const Json* jf = &jt;
+    if (const Json* f = field(jt, "function")) {
+        if (!f->is_object()) { err = "each tool function must be an object"; return false; }
+        jf = f;
+    }
+    return parse_tool_fn(*jf, out, err);
+}
+
 bool parse_chat_messages(const Json& root, std::vector<ChatMessage>& msgs, std::string& err) {
     const Json* m = field(root, "messages");
     if (!m || !m->is_array() || m->get_array().empty()) {
@@ -300,13 +428,132 @@ bool parse_chat_messages(const Json& root, std::vector<ChatMessage>& msgs, std::
         if (!jm.is_object()) { err = "each message must be an object"; return false; }
         std::string role;
         if (!get_string(field(jm, "role"), role)) { err = "message missing role"; return false; }
+        if (role == "developer") role = "system";
         ChatMessage cm;
         cm.role = role;
         if (!extract_message_content(field(jm, "content"), cm.content, err)) return false;
         std::string reasoning;
         if (get_string(field(jm, "reasoning_content"), reasoning) || get_string(field(jm, "reasoning"), reasoning))
             cm.reasoning = reasoning;
+        if (get_string(field(jm, "name"), cm.name) == false) cm.name.clear();
+        if (get_string(field(jm, "tool_call_id"), cm.tool_call_id) == false) cm.tool_call_id.clear();
+        if (const Json* tcs = field(jm, "tool_calls")) {
+            if (!tcs->is_array()) { err = "tool_calls must be a list of objects"; return false; }
+            for (const Json& jc : tcs->get_array()) {
+                ChatToolCall call;
+                if (!parse_tool_call_json(jc, call, err)) return false;
+                cm.tool_calls.push_back(std::move(call));
+            }
+        }
         msgs.push_back(std::move(cm));
+    }
+    // Restore a complete run of tool results to its assistant call order.
+    for (size_t i = 0; i < msgs.size();) {
+        if (msgs[i].role != "tool") { ++i; continue; }
+        size_t j = i + 1;
+        while (j < msgs.size() && msgs[j].role == "tool") ++j;
+        if (i > 0 && msgs[i - 1].role == "assistant" && !msgs[i - 1].tool_calls.empty()) {
+            const auto& calls = msgs[i - 1].tool_calls;
+            bool ok = calls.size() == j - i;
+            for (size_t a = 0; ok && a < calls.size(); ++a) {
+                if (calls[a].id.empty()) ok = false;
+                for (size_t b = 0; ok && b < calls.size(); ++b)
+                    if (b != a && calls[a].id == calls[b].id) ok = false;
+            }
+            for (size_t a = 0; ok && a < j - i; ++a) {
+                const std::string& id = msgs[i + a].tool_call_id;
+                if (id.empty()) { ok = false; break; }
+                bool found = false;
+                for (const auto& c : calls) if (c.id == id) { found = true; break; }
+                if (!found) { ok = false; break; }
+                for (size_t b = 0; b < a && ok; ++b)
+                    if (msgs[i + b].tool_call_id == id) ok = false;
+            }
+            if (ok) {
+                std::vector<ChatMessage> ordered;
+                ordered.reserve(j - i);
+                for (const auto& c : calls) {
+                    for (size_t a = i; a < j; ++a)
+                        if (msgs[a].tool_call_id == c.id) { ordered.push_back(msgs[a]); break; }
+                }
+                for (size_t a = 0; a < ordered.size(); ++a) msgs[i + a] = std::move(ordered[a]);
+            }
+        }
+        i = j;
+    }
+    return true;
+}
+
+bool parse_tools(const Json& root, std::vector<ChatToolDef>& tools, std::string& err) {
+    tools.clear();
+    const Json* t = field(root, "tools");
+    if (!t || t->is_null()) return true;
+    if (!t->is_array()) { err = "tools must be a list of tool objects"; return false; }
+    for (const Json& jt : t->get_array()) {
+        ChatToolDef def;
+        if (!parse_tool_def(jt, def, err)) return false;
+        tools.push_back(std::move(def));
+    }
+    return true;
+}
+
+bool apply_tool_choice(const Json& root, std::vector<ChatToolDef>& tools, bool& has_force,
+                       std::string& opening, std::string& forced_name, std::string& err) {
+    has_force = false;
+    opening.clear();
+    forced_name.clear();
+    const Json* tc = field(root, "tool_choice");
+    if (!tc || tc->is_null()) return true;
+    std::string kind, name;
+    if (tc->is_string()) {
+        kind = tc->get_string();
+        if (kind != "auto" && kind != "none" && kind != "required") {
+            err = "tool_choice: unsupported value; use auto, none, required or a named tool";
+            return false;
+        }
+    } else if (tc->is_object()) {
+        get_string(field(*tc, "type"), kind);
+        if (kind == "auto" || kind == "none") {}
+        else if (kind == "any" || kind == "required") kind = "required";
+        else if (kind == "function" || kind == "tool" || kind == "custom") {
+            const Json* fn = field(*tc, "function");
+            std::string fn_name;
+            if (fn && fn->is_object() && get_string(field(*fn, "name"), fn_name) && !fn_name.empty()) {
+                name = fn_name;
+            } else if (get_string(field(*tc, "name"), fn_name) && !fn_name.empty()) {
+                name = fn_name;
+            } else {
+                err = "tool_choice: a named choice needs the tool's name";
+                return false;
+            }
+            kind = "named";
+        } else {
+            err = "tool_choice: unsupported value; use auto, none, required or a named tool";
+            return false;
+        }
+    } else {
+        err = "tool_choice: unsupported value; use auto, none, required or a named tool";
+        return false;
+    }
+    if (kind == "none") {
+        tools.clear();
+        return true;
+    }
+    if (kind == "auto") return true;
+    if (kind == "required") {
+        if (tools.empty()) { err = "tool_choice: required needs at least one tool in the request"; return false; }
+        if (tools.size() == 1) name = tools[0].name;
+    } else if (kind == "named") {
+        bool found = false;
+        for (const ChatToolDef& t : tools) if (t.name == name) { found = true; break; }
+        if (!found) { err = "tool_choice: the request has no tool named " + name; return false; }
+    }
+    has_force = true;
+    if (name.empty()) {
+        opening = " to=";
+    } else {
+        forced_name = name;
+        opening = " to=" + name + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + name + "\">\n";
     }
     return true;
 }
@@ -438,19 +685,41 @@ void send_stream_error(glz::streaming_response& res, int code, const std::string
 
 struct ChatSetup {
     std::vector<ChatMessage> msgs;
+    std::vector<ChatToolDef> tools;
+    bool has_force = false;
+    std::string force_opening;
+    std::string forced_tool_name;
     SampleOptions sopt;
     int max_new = 0;
     std::vector<std::string> stops;
     std::string effort;
     bool stream = false;
+    bool include_usage = false;
     std::vector<int32_t> prompt;
 };
 
+bool parse_stream_options(const Json& root, bool stream, bool& include_usage, std::string& err) {
+    include_usage = false;
+    const Json* options = field(root, "stream_options");
+    if (!options || options->is_null()) return true;
+    if (!options->is_object()) { err = "stream_options: expected an object"; return false; }
+    const Json* usage = field(*options, "include_usage");
+    if (!usage || usage->is_null()) return true;
+    if (!usage->is_boolean()) { err = "stream_options.include_usage: expected a boolean"; return false; }
+    include_usage = usage->get_boolean() && stream;
+    return true;
+}
+
 bool prepare_chat(ServerState& st, const glz::request& req, const Json& root, ChatSetup& setup, std::string& err) {
     if (!parse_chat_messages(root, setup.msgs, err)) return false;
+    if (!parse_tools(root, setup.tools, err)) return false;
+    if (!apply_tool_choice(root, setup.tools, setup.has_force, setup.force_opening, setup.forced_tool_name, err))
+        return false;
     parse_sampling(root, setup.sopt, setup.max_new, st.opts.max_new_default, setup.stops, setup.effort, setup.stream);
+    if (!parse_stream_options(root, setup.stream, setup.include_usage, err)) return false;
     if (!build_chat_tokens(st.eng->tokenizer, setup.msgs, setup.effort, st.eng->m.context, setup.max_new,
-                           setup.prompt, nullptr, err)) return false;
+                           setup.prompt, nullptr, err, setup.tools, setup.has_force ? setup.force_opening : ""))
+        return false;
     const int64_t room = st.eng->m.context - (int64_t) setup.prompt.size();
     if (room < 1) { err = "prompt leaves no room for generation"; return false; }
     setup.max_new = setup.max_new > 0 ? (int) std::min<int64_t>(setup.max_new, room) : (int) room;
@@ -461,6 +730,7 @@ bool prepare_chat(ServerState& st, const glz::request& req, const Json& root, Ch
 struct ChatResult {
     std::string content;
     std::string reasoning;
+    std::vector<ChatToolCall> tool_calls;
     std::string finish_reason;
     long long prompt_tokens = 0;
     long long completion_tokens = 0;
@@ -484,13 +754,23 @@ void handle_chat_completions(ServerState& st, const glz::request& req, glz::stre
                 send_stream_error(res, 400, err);
                 return;
             }
-            const std::string raw = decode_tokens(st.eng->tokenizer, tokens, true);
-            parse_assistant_text(raw, out.content, out.reasoning);
+            ChatStreamParser parser(setup.tools, false);
+            if (setup.has_force) parser.start_forced(setup.force_opening, setup.forced_tool_name);
+            for (int32_t tok : tokens) {
+                ChatDelta d;
+                parser.feed(st.eng->tokenizer, tok, d);
+            }
+            ChatDelta tail;
+            parser.finish(tail);
+            out.content = parser.content();
+            out.reasoning = parser.reasoning();
+            out.tool_calls = parser.tool_calls();
             bool stop_hit = false;
             out.content = trim_stops(out.content, setup.stops, stop_hit);
             if (stop_hit || (!tokens.empty() && is_stop_id(st.stop_ids, tokens.back()))) out.finish_reason = "stop";
             else if ((int64_t) tokens.size() >= setup.max_new) out.finish_reason = "length";
             else out.finish_reason = "stop";
+            if (!out.tool_calls.empty() && out.finish_reason == "stop") out.finish_reason = "tool_calls";
             out.prompt_tokens = (long long) setup.prompt.size();
             out.completion_tokens = (long long) tokens.size();
         }
@@ -501,8 +781,20 @@ void handle_chat_completions(ServerState& st, const glz::request& req, glz::stre
         r.model = st.opts.model_id;
         ApiChatChoice c;
         c.message.role = "assistant";
-        c.message.content = out.content;
+        if (!out.content.empty()) c.message.content = out.content;
         if (!out.reasoning.empty()) c.message.reasoning_content = out.reasoning;
+        if (!out.tool_calls.empty()) {
+            std::vector<ApiToolCall> calls;
+            calls.reserve(out.tool_calls.size());
+            for (const ChatToolCall& tc : out.tool_calls) {
+                ApiToolCall out_tc;
+                out_tc.id = tc.id;
+                out_tc.function.name = tc.name;
+                out_tc.function.arguments = tc.arguments;
+                calls.push_back(std::move(out_tc));
+            }
+            c.message.tool_calls = std::move(calls);
+        }
         c.finish_reason = out.finish_reason;
         r.choices.push_back(std::move(c));
         r.usage = {out.prompt_tokens, out.completion_tokens, out.prompt_tokens + out.completion_tokens};
@@ -516,7 +808,7 @@ void handle_chat_completions(ServerState& st, const glz::request& req, glz::stre
     const long long created = unix_now();
     const std::string model = st.opts.model_id;
     auto send_chunk = [stream](const ApiChatChunk& ch) {
-        if (stream) stream->send_event("", write_json(ch));
+        if (stream) stream->send_event("", write_json_omit_null(ch));
     };
     {
         ApiChatChunk ch;
@@ -525,6 +817,7 @@ void handle_chat_completions(ServerState& st, const glz::request& req, glz::stre
         ch.model = model;
         ApiStreamChoice sc;
         sc.delta.role = "assistant";
+        sc.delta.content = std::string();
         ch.choices.push_back(std::move(sc));
         send_chunk(ch);
     }
@@ -546,10 +839,11 @@ void handle_chat_completions(ServerState& st, const glz::request& req, glz::stre
             ApiStreamChoice sc;
             sc.delta = std::move(delta);
             ch.choices.push_back(std::move(sc));
-            stream->send_event("", write_json(ch));
+            stream->send_event("", write_json_omit_null(ch));
         };
-        auto send_final = [&](const std::string& finish) {
+        auto send_final = [&](const std::string& finish, long long prompt_tokens, long long completion_tokens) {
             if (!stream) return;
+            ApiUsage usage{prompt_tokens, completion_tokens, prompt_tokens + completion_tokens};
             ApiChatChunk ch;
             ch.id = id;
             ch.created = created;
@@ -557,7 +851,16 @@ void handle_chat_completions(ServerState& st, const glz::request& req, glz::stre
             ApiStreamChoice sc;
             sc.finish_reason = finish;
             ch.choices.push_back(std::move(sc));
-            stream->send_event("", write_json(ch));
+            if (!setup.include_usage) ch.usage = usage;
+            stream->send_event("", write_json_omit_null(ch));
+            if (setup.include_usage) {
+                ApiChatChunk uc;
+                uc.id = id;
+                uc.created = created;
+                uc.model = model;
+                uc.usage = usage;
+                stream->send_event("", write_json_omit_null(uc));
+            }
             stream->send_event("", "[DONE]");
             stream->close();
         };
@@ -565,7 +868,8 @@ void handle_chat_completions(ServerState& st, const glz::request& req, glz::stre
         const size_t keep_tail = setup.stops.empty() ? 0 : max_stop_len(setup.stops) - 1;
         std::string hold;
         bool stop_hit = false;
-        ChatStreamParser parser;
+        ChatStreamParser parser(setup.tools, true);
+        if (setup.has_force) parser.start_forced(setup.force_opening, setup.forced_tool_name);
         auto emit_content = [&](const std::string& text, bool final) {
             if (text.empty() || stop_hit) return;
             if (setup.stops.empty()) {
@@ -584,6 +888,29 @@ void handle_chat_completions(ServerState& st, const glz::request& req, glz::stre
                 send_delta(std::move(d));
             }
         };
+        auto send_parser_delta = [&](ChatDelta& d) {
+            if (!d.reasoning.empty()) {
+                ApiDelta rd;
+                rd.reasoning_content = d.reasoning;
+                send_delta(std::move(rd));
+            }
+            for (const ChatToolDelta& ev : d.tool_deltas) {
+                ApiDelta td;
+                ApiToolCallDelta tc;
+                tc.index = ev.index;
+                if (ev.kind == ChatToolDelta::Kind::Start) {
+                    tc.id = ev.id;
+                    tc.type = "function";
+                    tc.function.name = ev.name;
+                    tc.function.arguments = std::string();
+                } else {
+                    tc.function.arguments = ev.arguments;
+                }
+                td.tool_calls = std::vector<ApiToolCallDelta>{std::move(tc)};
+                send_delta(std::move(td));
+            }
+            if (!d.content.empty()) emit_content(d.content, false);
+        };
 
         std::string err;
         std::vector<int32_t> tokens;
@@ -594,12 +921,7 @@ void handle_chat_completions(ServerState& st, const glz::request& req, glz::stre
             auto on_token = [&](int32_t tok) {
                 ChatDelta d;
                 parser.feed(state.eng->tokenizer, tok, d);
-                if (!d.reasoning.empty()) {
-                    ApiDelta rd;
-                    rd.reasoning_content = d.reasoning;
-                    send_delta(std::move(rd));
-                }
-                if (!d.content.empty()) emit_content(d.content, false);
+                send_parser_delta(d);
             };
             ok = state.eng->generate(setup.prompt, setup.max_new, state.opts.spec_drafts, setup.sopt, false, tokens,
                                      stats, err, nullptr, &state.stop_ids, on_token);
@@ -613,18 +935,14 @@ void handle_chat_completions(ServerState& st, const glz::request& req, glz::stre
         }
         ChatDelta tail;
         parser.finish(tail);
-        if (!tail.reasoning.empty()) {
-            ApiDelta rd;
-            rd.reasoning_content = tail.reasoning;
-            send_delta(std::move(rd));
-        }
-        if (!tail.content.empty()) emit_content(tail.content, false);
+        send_parser_delta(tail);
         emit_content({}, true);
         std::string finish;
         if (stop_hit || (!tokens.empty() && is_stop_id(state.stop_ids, tokens.back()))) finish = "stop";
         else if ((int64_t) tokens.size() >= setup.max_new) finish = "length";
         else finish = "stop";
-        send_final(finish);
+        if (!parser.tool_calls().empty() && finish == "stop") finish = "tool_calls";
+        send_final(finish, (long long) setup.prompt.size(), (long long) tokens.size());
     }).detach();
 }
 
