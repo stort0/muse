@@ -2,6 +2,8 @@
 
 Targeted at `sm_120` (**RTX 5080 16 GB**/**RTX 5070 Ti 16GB**/**RTX 5060 Ti 16GB**, CUDA **13.5**) with an **AVX-512** host.
 
+Download the model on [HuggingFace](https://huggingface.co/stort0/Muse-Glimmer-1.5-30B-Muse).
+
 ## Build
 
 ```bash
