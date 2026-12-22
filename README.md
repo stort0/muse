@@ -51,8 +51,8 @@ cmake --build build -j
 ### bench
 
 ```bash
-./build/muse-bench model.muse --ctx 8192 --pp 512 --tg 128 --spec 15 \
-  --prompt-chunk 1024 --runs 5 --warmup 1 --label my-change --csv perf.csv
+./build/muse-bench model.muse --ctx 16384 --pp 8192 --tg 1024 --spec 15 \
+  --prompt-chunk 896 --runs 5 --warmup 1 --label my-change --csv perf.csv
 # optional:
 #   --inputs prose,code,structured
 #   --profile (cudaProfilerStart/Stop for nsys/ncu)
@@ -103,20 +103,20 @@ Without `--nvfp4`, the BF16 model is used for everything, but the resulting mode
 
 | configuration | weights | KV | draft rings | scratch |  free VRAM |
 |---    |---:|---:|---:|---:|---:|
-| ctx 8192, spec 0 | 11794.5 MiB | 146.2 MiB | 0 | 434.4 MiB | 3145.6 MiB |
-| ctx 8192, spec 15 | 13577.4 MiB | 146.2 MiB | 41.2 MiB | 507.5 MiB | 1247.6 MiB |
-| ctx 131072, spec 15 | 13577.4 MiB | 585.0 MiB | 41.2 MiB | 507.5 MiB | 809.6 MiB |
-| ctx 262144, spec 0 | 11794.5 MiB | 1053.0 MiB | 0 | 434.4 MiB | 2239.6 MiB |
-| ctx 262144, spec 15 | 13577.4 MiB | 1053.0 MiB | 41.2 MiB | 507.5 MiB | 341.6 MiB |
+| ctx 8192, spec 0 | 11794.5 MiB | 142.6 MiB | 0 | 386.7 MiB | 3198.9 MiB |
+| ctx 8192, spec 15 | 13577.4 MiB | 142.6 MiB | 41.2 MiB | 450.0 MiB | 1308.9 MiB |
+| ctx 131072, spec 15 | 13577.4 MiB | 581.3 MiB | 41.2 MiB | 450.0 MiB | 870.9 MiB |
+| ctx 262144, spec 0 | 11794.5 MiB | 1049.3 MiB | 0 | 386.7 MiB | 2292.9 MiB |
+| ctx 262144, spec 15 | 13577.4 MiB | 1049.3 MiB | 41.2 MiB | 450.0 MiB | 402.9 MiB |
 
 “Free VRAM” is measured **after** the startup warmup (all runtime caches/modules loaded).
 
-Deterministic `muse-bench` results *(ctx 16384, pp 8192, tg 1024, spec 15, prompt chunk 1024,
+Deterministic `muse-bench` results *(ctx 16384, pp 8192, tg 1024, spec 15, prompt chunk 896,
 temp 0, median of 5 runs)*:
 
 | input | pp tok/s | tg tok/s |
 |---|---:|---:|
-| prose   | 3877.12 | 115.88 |
-| code  | 3868.14 | 229.85 |
-| structured  | 3862.64 | 382.58 |
-| **geomean all** | **3869.29** | **216.80** |
+| prose   | 3893.38 | 115.90 |
+| code  | 3887.10 | 229.81 |
+| structured  | 3880.92 | 382.41 |
+| **geomean all** | **3887.13** | **216.77** |
