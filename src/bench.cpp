@@ -272,10 +272,12 @@ int main(int argc, char** argv) {
             return 1;
         }
         for (int i = 0; i < o.warmup; ++i) {
+            eng.clear_prompt_cache();
             if (!eng.generate(pp_prompt, 1, o.spec, sopt, false, out, st, err)) {
                 std::fprintf(stderr, "warmup pp failed for %s: %s\n", spec.name.c_str(), err.c_str());
                 return 1;
             }
+            eng.clear_prompt_cache();
             if (!eng.generate(tg_prompt, o.tg_tokens + 1, o.spec, sopt, false, out, st, err)) {
                 std::fprintf(stderr, "warmup tg failed for %s: %s\n", spec.name.c_str(), err.c_str());
                 return 1;
@@ -284,6 +286,7 @@ int main(int argc, char** argv) {
         std::vector<double> pp_ms, pp_tps, tg_ms, tg_tps;
         double acc_ratio = 0.0, rows_per_tok = 0.0;
         for (int r = 0; r < o.runs; ++r) {
+            eng.clear_prompt_cache();
             if (!eng.generate(pp_prompt, 1, o.spec, sopt, false, out, st, err)) {
                 std::fprintf(stderr, "pp run failed for %s: %s\n", spec.name.c_str(), err.c_str());
                 return 1;
@@ -291,6 +294,7 @@ int main(int argc, char** argv) {
             const double pms = st.prompt_ms;
             const double ptps = pms > 0.0 ? (double) o.pp_tokens / (pms / 1000.0) : 0.0;
 
+            eng.clear_prompt_cache();
             if (!eng.generate(tg_prompt, o.tg_tokens + 1, o.spec, sopt, false, out, st, err)) {
                 std::fprintf(stderr, "tg run failed for %s: %s\n", spec.name.c_str(), err.c_str());
                 return 1;

@@ -34,6 +34,7 @@ struct GenStats {
     int64_t drafted = 0;
     int64_t accepted = 0;
     int64_t decoded_rows = 0;
+    int64_t cached_tokens = 0;
     double prompt_ms = 0.0;
     double decode_ms = 0.0;
 };
@@ -53,7 +54,10 @@ public:
     bool init(const std::string& manifest_path, int64_t ctx, int spec_drafts, int prompt_chunk, std::string& err);
     bool encode_image(const std::string& path, int max_image_tokens, std::vector<float>& rows, int& n_rows, std::string& err);
 
-    bool prefill(const int32_t* tokens, int64_t n, std::string& err, const std::vector<ImageEmbedding>* images = nullptr);
+    bool prefill(const int32_t* tokens, int64_t n, std::string& err, const std::vector<ImageEmbedding>* images = nullptr,
+                 int64_t start = 0);
+    // Drop the in-memory KV prompt prefix cache (the next generate fully prefills its prompt).
+    void clear_prompt_cache();
     bool forward_prompt_chunk(const int32_t* tokens, int rows, int64_t pos0, std::string& err,
                               const std::vector<ImageEmbedding>* images = nullptr, bool last_chunk = true,
                               bool taps = true);
@@ -86,6 +90,14 @@ private:
     basalt::kernels::RopeSpec draft_rope() const;
     bool stage_tokens_positions(const int32_t* tokens, int rows, int64_t pos0,
                                 const basalt::kernels::DraftTree* tree = nullptr);
+
+    // Prefix cache state for the single live KV cache. `prompt_cache_tokens_` is the last prompt token sequence
+    // (prompt-path KV only; generated decode tokens are not cached). `prompt_cache_swa_from_` is the lowest cached
+    // position still present in the sliding-window rings.
+    bool prompt_cache_valid_ = false;
+    std::vector<int32_t> prompt_cache_tokens_;
+    int64_t prompt_cache_swa_from_ = 0;
+    int64_t kv_write_max_ = -1;
 };
 
 }  // namespace muse

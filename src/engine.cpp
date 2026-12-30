@@ -194,6 +194,7 @@ bool Engine::stage_tokens_positions(const int32_t* tokens, int rows, int64_t pos
 bool Engine::forward_prompt_chunk(const int32_t* tokens, int rows, int64_t pos0, std::string& err,
                                   const std::vector<ImageEmbedding>* images, bool last_chunk, bool taps) {
     const Config& g = m.cfg;
+    if (rows > 0 && pos0 + rows - 1 > kv_write_max_) kv_write_max_ = pos0 + rows - 1;
     Scratch& S = m.S;
     const int E = g.n_embd, F = g.n_ff;
     const int64_t qd = S.qd, kd = S.kd, QG = S.QG;
@@ -337,6 +338,7 @@ bool Engine::forward_decode(const int32_t* tokens, int rows, int64_t pos0, std::
     const float qscale = g.q_scale / std::sqrt((float) g.hd);
 
     if (tree && (rows > 16 || rows > tree->n_nodes || !S.tree_tab)) { err = "bad draft tree window"; return false; }
+    if (rows > 0 && pos0 + rows - 1 > kv_write_max_) kv_write_max_ = pos0 + rows - 1;
     if (!stage_tokens_positions(tokens, rows, pos0, tree)) return false;
     if (tree) {
         int32_t tab[16 * mm::kTreeSlots] = {};
@@ -564,9 +566,17 @@ bool Engine::head_from_x(const float* x_rows, int rows, bool softcap) {
     return true;
 }
 
-bool Engine::prefill(const int32_t* tokens, int64_t n, std::string& err, const std::vector<ImageEmbedding>* images) {
+void Engine::clear_prompt_cache() {
+    prompt_cache_valid_ = false;
+    prompt_cache_tokens_.clear();
+    prompt_cache_swa_from_ = 0;
+}
+
+bool Engine::prefill(const int32_t* tokens, int64_t n, std::string& err, const std::vector<ImageEmbedding>* images,
+                     int64_t start) {
     if (n <= 0) { err = "empty prompt"; return false; }
-    int64_t off = 0;
+    if (start < 0 || start >= n) { err = "empty prompt prefill range"; return false; }
+    int64_t off = start;
     int last_rows = 0;
     while (off < n) {
         const int rows = (int) std::min<int64_t>(m.prompt_chunk, n - off);
@@ -829,6 +839,7 @@ bool Engine::sample_rows(const float* logits, int rows, const SampleOptions& opt
 }
 
 bool Engine::score_tokens(const int32_t* tokens, int64_t n, double& nll, int64_t& scored, std::string& err) {
+    prompt_cache_valid_ = false;
     nll = 0.0;
     scored = 0;
     if (n < 2) { err = "score needs at least two tokens"; return false; }
@@ -870,8 +881,42 @@ bool Engine::generate(const std::vector<int32_t>& prompt, int max_new, int spec_
     if ((int64_t) prompt.size() + 1 > m.context) { err = "prompt does not fit in context"; return false; }
     if (max_new < 0) max_new = 0;  // <= 0 means uncapped (bounded only by stop/context)
 
+    int64_t cache_start = 0;
+    int64_t old_swa_from = prompt_cache_swa_from_;
+    const bool has_images = images && !images->empty();
+    if (!has_images && prompt_cache_valid_ && !prompt_cache_tokens_.empty() && prompt.size() > 1) {
+        const size_t limit = std::min(prompt_cache_tokens_.size(), prompt.size() - 1);
+        size_t common = 0;
+        while (common < limit && prompt_cache_tokens_[common] == prompt[common]) ++common;
+        // Prompt chunks are processed in fixed `prompt_chunk` slices from position 0. Reuse only whole slices:
+        // prefix chunks then have the exact same row counts as a full prefill, while a partial slice would be
+        // recomputed with a different row tile (some prompt GEMM/attention paths reduce in row-tile-dependent order).
+        const int64_t aligned = ((int64_t) common / m.prompt_chunk) * m.prompt_chunk;
+        if (aligned > 0) {
+            bool has_swa = false;
+            for (char c : m.cfg.swa) if (c) { has_swa = true; break; }
+            bool swa_ok = true;
+            if (has_swa) {
+                const int64_t need_lo = std::max<int64_t>(0, aligned - (int64_t) m.cfg.window + 1);
+                swa_ok = old_swa_from <= need_lo;
+            }
+            if (swa_ok) cache_start = aligned;
+        }
+    }
+    if (m.has_drafter && cache_start > 0) {
+        const int64_t old_res_from = std::max<int64_t>(draft_from, draft_end - m.draft_ring_cap);
+        if (old_res_from < cache_start && draft_end >= cache_start) {
+            draft_from = old_res_from;
+        } else {
+            draft_from = draft_end = cache_start;
+        }
+    }
+    prompt_cache_valid_ = false;
+    kv_write_max_ = -1;
+
     auto t0 = std::chrono::steady_clock::now();
-    if (!prefill(prompt.data(), (int64_t) prompt.size(), err, images)) return false;
+    if (!prefill(prompt.data(), (int64_t) prompt.size(), err, images, cache_start)) return false;
+    stats.cached_tokens = cache_start;
 
     uint64_t sample_counter = 0;
     std::vector<int32_t> picks;
@@ -980,7 +1025,25 @@ bool Engine::generate(const std::vector<int32_t>& prompt, int max_new, int spec_
     }
     auto t3 = std::chrono::steady_clock::now();
     stats.decode_ms = std::chrono::duration<double, std::milli>(t3 - t2).count();
-    cudaStreamSynchronize(stream);
+    cudaError_t ce = cudaStreamSynchronize(stream);
+    if (ce != cudaSuccess) { err = std::string("CUDA sync: ") + cudaGetErrorString(ce); return false; }
+    if (!has_images) {
+        // Only cache the prompt prefix: its KV was produced by the prompt path, so reusing it gives bit-identical
+        // results to a full prefill. Generated-token KV comes from the decode path (different arithmetic) and is
+        // intentionally not reused as a prompt prefix.
+        int64_t swa_from = 0;
+        bool has_swa = false;
+        for (char c : m.cfg.swa) if (c) { has_swa = true; break; }
+        if (has_swa) {
+            const int64_t cap = m.ring_cells();
+            const int64_t lower = kv_write_max_ >= 0 ? kv_write_max_ - cap + 1 : 0;
+            swa_from = std::max<int64_t>(0, lower);
+            if (cache_start > 0) swa_from = std::max<int64_t>(swa_from, old_swa_from);
+        }
+        prompt_cache_tokens_ = prompt;
+        prompt_cache_swa_from_ = swa_from;
+        prompt_cache_valid_ = true;
+    }
     return true;
 }
 

@@ -61,13 +61,13 @@ static void print_stats(const GenStats& st) {
     const double tps = st.decode_ms > 0 ? dec_tok / (st.decode_ms / 1000.0) : 0.0;
     std::fprintf(stderr,
                  "[muse] prompt=%lld tok in %.1f ms (%.1f t/s) | gen=%lld tok in %.1f ms (%.1f t/s) | "
-                 "rounds=%lld drafted=%lld accepted=%lld (%.1f%%) rows=%lld\n",
+                 "rounds=%lld drafted=%lld accepted=%lld (%.1f%%) rows=%lld cached=%lld\n",
                  (long long) st.prompt_tokens, st.prompt_ms,
                  st.prompt_ms > 0 ? st.prompt_tokens / (st.prompt_ms / 1000.0) : 0.0,
                  (long long) st.generated, st.decode_ms, tps,
                  (long long) st.rounds, (long long) st.drafted, (long long) st.accepted,
                  st.drafted ? 100.0 * (double) st.accepted / (double) st.drafted : 0.0,
-                 (long long) st.decoded_rows);
+                 (long long) st.decoded_rows, (long long) st.cached_tokens);
 }
 
 static int run_chat_mode(Engine& eng, int max_new, int spec, const SampleOptions& opt,
