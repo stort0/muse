@@ -34,6 +34,10 @@ static void pretok_museglimmer(const char* text, size_t size, std::vector<size_t
 
 void Engine::cleanup() {
     if (stream) { cudaStreamSynchronize(stream); cudaStreamDestroy(stream); stream = nullptr; }
+    for (RingCheckpoint& c : checkpoints_) {
+        if (c.data) cudaFreeHost(c.data);
+        c = RingCheckpoint{};
+    }
     vision.reset();
     m.destroy();
 }
@@ -570,6 +574,56 @@ void Engine::clear_prompt_cache() {
     prompt_cache_valid_ = false;
     prompt_cache_tokens_.clear();
     prompt_cache_swa_from_ = 0;
+    for (RingCheckpoint& c : checkpoints_) c.pos = 0;
+}
+
+// The copies are ordered on `stream` with the forwards around them, and the host side is pinned, so nothing waits here.
+bool Engine::copy_rings(uint8_t* host, bool save, std::string& err) {
+    size_t off = 0;
+    cudaError_t ce = cudaSuccess;
+    auto copy = [&](void* dev, size_t bytes) {
+        if (ce == cudaSuccess && host)
+            ce = save ? cudaMemcpyAsync(host + off, dev, bytes, cudaMemcpyDeviceToHost, stream)
+                      : cudaMemcpyAsync(dev, host + off, bytes, cudaMemcpyHostToDevice, stream);
+        off += bytes;
+    };
+    for (int l = 0; l < m.cfg.n_layers; ++l) {
+        if (!m.cfg.swa[(size_t) l]) continue;
+        const KvLayer& c = m.kv[(size_t) l];
+        copy(c.k, (size_t) (c.cs * c.cap));
+        copy(c.v, (size_t) (c.vcs * c.cap));
+    }
+    if (m.has_drafter) copy(m.draft_ring_buf, m.draft_ring_bytes);
+    checkpoint_bytes_ = off;
+    if (ce != cudaSuccess) { err = std::string("prompt cache checkpoint: ") + cudaGetErrorString(ce); return false; }
+    return true;
+}
+
+bool Engine::save_checkpoint(int64_t pos, std::string& err) {
+    if (!checkpoints_on_) return true;
+    RingCheckpoint& c = checkpoints_[0].pos <= checkpoints_[1].pos ? checkpoints_[0] : checkpoints_[1];
+    c.pos = 0;
+    if (!c.data) {
+        if (!checkpoint_bytes_ && !copy_rings(nullptr, true, err)) return false;
+        if (checkpoint_bytes_ && cudaMallocHost((void**) &c.data, checkpoint_bytes_) != cudaSuccess) c.data = nullptr;
+        if (!c.data) {   // the cache then only lasts while the rings still hold the window
+            cudaGetLastError();
+            checkpoints_on_ = false;
+            return true;
+        }
+    }
+    if (!copy_rings(c.data, true, err)) return false;
+    c.pos = pos;
+    c.draft_from = draft_from;
+    c.draft_end = draft_end;
+    return true;
+}
+
+bool Engine::restore_checkpoint(const RingCheckpoint& c, std::string& err) {
+    if (!copy_rings(c.data, false, err)) return false;
+    draft_from = c.draft_from;
+    draft_end = c.draft_end;
+    return true;
 }
 
 bool Engine::prefill(const int32_t* tokens, int64_t n, std::string& err, const std::vector<ImageEmbedding>* images,
@@ -593,6 +647,8 @@ bool Engine::prefill(const int32_t* tokens, int64_t n, std::string& err, const s
         }
         last_rows = rows;
         off += rows;
+        if (prefill_checkpoints_ && off % m.prompt_chunk == 0 && off + 2 * (int64_t) m.prompt_chunk > n &&
+            !save_checkpoint(off, err)) return false;
     }
     // logits of the last prompt token from the last chunk's residual
     const int E = m.cfg.n_embd;
@@ -883,6 +939,7 @@ bool Engine::generate(const std::vector<int32_t>& prompt, int max_new, int spec_
 
     int64_t cache_start = 0;
     int64_t old_swa_from = prompt_cache_swa_from_;
+    const RingCheckpoint* restore = nullptr;
     const bool has_images = images && !images->empty();
     if (!has_images && prompt_cache_valid_ && !prompt_cache_tokens_.empty() && prompt.size() > 1) {
         const size_t limit = std::min(prompt_cache_tokens_.size(), prompt.size() - 1);
@@ -900,10 +957,25 @@ bool Engine::generate(const std::vector<int32_t>& prompt, int max_new, int spec_
                 const int64_t need_lo = std::max<int64_t>(0, aligned - (int64_t) m.cfg.window + 1);
                 swa_ok = old_swa_from <= need_lo;
             }
-            if (swa_ok) cache_start = aligned;
+            if (swa_ok) {
+                cache_start = aligned;
+            } else {
+                for (const RingCheckpoint& c : checkpoints_) {
+                    if (c.pos <= cache_start || c.pos > aligned) continue;
+                    cache_start = c.pos;
+                    restore = &c;
+                }
+            }
         }
     }
-    if (m.has_drafter && cache_start > 0) {
+    // Checkpoints past the reused prefix belong to other tokens (the rest stay valid: this prompt shares them).
+    for (RingCheckpoint& c : checkpoints_) if (c.pos > cache_start) c.pos = 0;
+    prefill_checkpoints_ = !has_images;
+    if (restore) {
+        prompt_cache_valid_ = false;
+        if (!restore_checkpoint(*restore, err)) return false;
+        old_swa_from = std::max<int64_t>(0, cache_start - (int64_t) m.cfg.window + 1);
+    } else if (m.has_drafter && cache_start > 0) {
         const int64_t old_res_from = std::max<int64_t>(draft_from, draft_end - m.draft_ring_cap);
         if (old_res_from < cache_start && draft_end >= cache_start) {
             draft_from = old_res_from;

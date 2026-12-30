@@ -91,6 +91,24 @@ private:
     bool stage_tokens_positions(const int32_t* tokens, int rows, int64_t pos0,
                                 const basalt::kernels::DraftTree* tree = nullptr);
 
+    // Copy of the window rings (target and drafter) in pinned host memory, as they were after the prompt's first `pos`
+    // tokens. A long reply overwrites the ring cells that the next prompt's reused prefix needs; the global layers' cells
+    // are addressed by position and stay in place.
+    struct RingCheckpoint {
+        int64_t pos = 0;   // 0: empty
+        int64_t draft_from = 0, draft_end = 0;
+        uint8_t* data = nullptr;
+    };
+    bool copy_rings(uint8_t* host, bool save, std::string& err);
+    bool save_checkpoint(int64_t pos, std::string& err);
+    bool restore_checkpoint(const RingCheckpoint& c, std::string& err);
+    // Checkpoints at the last two chunk boundaries of the cached prompt: the end of a prompt can be rendered differently
+    // in the next one, which then still shares the boundary before it.
+    RingCheckpoint checkpoints_[2];
+    size_t checkpoint_bytes_ = 0;
+    bool checkpoints_on_ = true;       // off when the pinned memory could not be allocated
+    bool prefill_checkpoints_ = false; // the running prefill saves checkpoints
+
     // Prefix cache state for the single live KV cache. `prompt_cache_tokens_` is the last prompt token sequence
     // (prompt-path KV only; generated decode tokens are not cached). `prompt_cache_swa_from_` is the lowest cached
     // position still present in the sliding-window rings.
