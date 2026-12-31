@@ -127,7 +127,7 @@ temp 0, median of 5 runs)*:
 | **geomean all** | **3902.21** | **216.92** |
 
 > [!NOTE]
-> `muse-bench` long answers may repeat and favor drafting, so do treat these values
+> `muse-bench` long answers may repeat and favor drafting, so treat these values
 > as peak performance.
 
 Realistic speed in a conversation (262144 ctx, 8 turns):
