@@ -116,12 +116,22 @@ Without `--nvfp4`, the BF16 model is used for everything, but the resulting mode
 
 “Free VRAM” is measured **after** the startup warmup (all runtime caches/modules loaded).
 
-Deterministic `muse-bench` results *(ctx 16384, pp 8192, tg 1024, spec 15, prompt chunk 896,
+Deterministic `muse-bench` results *(ctx 262144, pp 8192, tg 1024, spec 15, prompt chunk 896,
 temp 0, median of 5 runs)*:
 
 | input | pp tok/s | tg tok/s |
 |---|---:|---:|
-| prose   | 3893.38 | 115.90 |
-| code  | 3887.10 | 229.81 |
-| structured  | 3880.92 | 382.41 |
-| **geomean all** | **3887.13** | **216.77** |
+| prose   | 3908.70 | 115.94 |
+| code  | 3901.24 | 229.99 |
+| structured  | 3896.70 | 382.79 |
+| **geomean all** | **3902.21** | **216.92** |
+
+> [!NOTE]
+> `muse-bench` long answers may repeat and favor drafting, so do treat these values
+> as peak performance.
+
+Realistic speed in a conversation (262144 ctx, 8 turns):
+
+| pp tok/s | tg tok/s |
+|---:|---:|
+| **~3600** | **~169** |
